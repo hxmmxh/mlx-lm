@@ -6146,6 +6146,76 @@ class TestModels(unittest.TestCase):
         from_oneshot = model(last, cache=oneshot_cache)
         self.assertTrue(mx.allclose(from_chunked, from_oneshot, rtol=1e-4, atol=1e-4))
 
+    def test_spark3(self):
+        from mlx_lm.models import spark3
+
+        config = dict(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=8,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=32,
+            q_lora_rank=32,
+            vocab_size=128,
+            sliding_window=8,
+            kv_source_layer_ids=[3],
+            tie_word_embeddings=True,
+        )
+        args = spark3.ModelArgs.from_dict(dict(model_type="spark3", text_config=config))
+        self.model_test_runner(spark3.Model(args), "spark3", 128, 8)
+
+        config.update(
+            indexer_n_heads=2,
+            indexer_kv_heads=1,
+            indexer_head_dim=16,
+            indexer_budget=8,
+            indexer_compress_ratio=4,
+        )
+        model = spark3.Model(spark3.ModelArgs(model_type="spark3", **config))
+        cache = make_prompt_cache(model)
+        self.assertEqual(len(cache), 7)
+        self.assertIsInstance(cache[0], RotatingKVCache)
+        self.assertIsInstance(cache[3], KVCache)
+        self.assertFalse(hasattr(model.layers[7].self_attn, "k_proj"))
+
+        # Cross the window and the block budget with a partial block in the cache.
+        # Use FP32 on CPU to avoid TF32 differences between prefill and decode.
+        with mx.stream(mx.cpu):
+            ids = mx.arange(38).reshape(2, 19)
+            expected = model(ids)
+            parts = [
+                model(chunk, cache=cache)
+                for chunk in mx.split(ids, [10, 17, 18], axis=1)
+            ]
+            self.assertTrue(
+                mx.allclose(mx.concatenate(parts, axis=1), expected, atol=1e-4)
+            )
+        self.assertTrue(all(c.offset == 19 for c in cache))
+
+        # With tied scores, keep the first two complete blocks and the open tail.
+        attn = model.layers[3].self_attn
+        mask = attn.indexer.mask(
+            mx.zeros((1, 3, 32)), mx.zeros((1, 3, 16)), attn.rope, 10
+        )
+        self.assertEqual(
+            mask[0, 0].tolist(),
+            [
+                [True] * 11 + [False] * 2,
+                [True] * 8 + [False] * 5,
+                [True] * 8 + [False] * 4 + [True],
+            ],
+        )
+
+        # Force uneven query chunks across a block boundary with cached history.
+        indexer = attn.indexer
+        q = mx.random.normal((2, 11, 32))
+        keys = mx.random.normal((2, 5, 16))
+        expected = indexer.mask(q, keys, attn.rope, 10)
+        with mock.patch.object(indexer, "_max_scores", 2 * 2 * 5 * 4):
+            chunked = indexer.mask(q, keys, attn.rope, 10)
+        self.assertTrue(mx.array_equal(chunked, expected))
+
 
 class TestVLSanitize(unittest.TestCase):
     # Newer layout
