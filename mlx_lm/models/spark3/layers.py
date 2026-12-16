@@ -8,6 +8,7 @@ from mlx_lm.kernels import sparse_attention
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.models.cache import CacheList, RotatingKVCache
 from mlx_lm.models.spark3.config import ModelArgs
+from mlx_lm.models.spark3.topk import select_blocks
 
 __all__ = ["Attention", "Indexer", "MLP", "TransformerBlock"]
 
@@ -63,8 +64,13 @@ class Indexer(nn.Module):
     def gather(self, q, keys, rope, offset, k, v):
         # At decode all complete blocks are visible. Keep them in token order.
         q, keys = self._prepare(q, keys, rope, offset)
-        order = mx.argsort(-self._scores(q, keys)[:, 0], axis=-1)
-        blocks = mx.sort(order[:, : self.budget], axis=-1)
+        scores = self._scores(q, keys)
+        blocks = None if self.training else select_blocks(scores, None, self.budget)
+        if blocks is None:
+            order = mx.argsort(-scores[:, 0], axis=-1)
+            blocks = mx.sort(order[:, : self.budget], axis=-1)
+        else:
+            blocks = blocks[:, 0]
         ids = blocks[..., None] * self.ratio + mx.arange(self.ratio, dtype=blocks.dtype)
         ids = ids.reshape(q.shape[0], -1)
         # The unfinished block is always visible and is not in the ranking.
@@ -118,6 +124,11 @@ class Indexer(nn.Module):
         positions = mx.arange(offset, offset + q.shape[2])[:, None]
         complete = (positions + 1) // self.ratio
         scores = self._scores(q, keys)
+        if not self.training:
+            blocks = select_blocks(scores, complete[:, 0], self.budget)
+            if blocks is not None:
+                return blocks, complete, positions
+
         visible = mx.arange(keys.shape[-1]) < complete
         order = self._prefill_topk(mx.where(visible, -scores, mx.inf))
         if token_order:

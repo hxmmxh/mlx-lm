@@ -9,6 +9,7 @@ from mlx_lm.kernels import sparse_attention
 from mlx_lm.models.cache import RotatingKVCache
 from mlx_lm.models.spark3 import Model, ModelArgs, layers
 from mlx_lm.models.spark3.layers import Attention
+from mlx_lm.models.spark3.topk import select_blocks
 
 
 def model_args(**kwargs):
@@ -71,6 +72,81 @@ class TestSpark3Prefill(unittest.TestCase):
             attn(x, cache=RotatingKVCache(8, keep=1))
             attn(x, cache=RotatingKVCache(16))
             self.assertEqual(op.call_count, 4)
+
+    def test_topk_fallback(self):
+        scores = mx.zeros((1, 1, 4096))
+        counts = mx.array([4096])
+        self.assertIsNone(select_blocks(scores, counts, 128))
+        self.assertIsNone(select_blocks(scores[..., :-1], counts - 1, 512))
+        self.assertIsNone(select_blocks(scores.astype(mx.float16), counts, 512))
+        with mx.stream(mx.cpu):
+            self.assertIsNone(select_blocks(scores, counts, 512))
+            self.assertIsNone(select_blocks(scores, None, 512))
+
+    @unittest.skipUnless(mx.metal.is_available(), "Requires Metal")
+    def test_decode_topk(self):
+        attn = Attention(model_args(), 3)
+        indexer = attn.indexer
+        indexer.budget = 512
+        q = mx.zeros((2, 1, 32))
+        for tail, n in enumerate((4096, 40959, 40960, 65537)):
+            # One row has ties across tiles. The other has a unique last winner.
+            scores = mx.zeros((2, 1, n))
+            scores[1, 0, ::17] = 1
+            scores[1, 0, -1] = 2
+            keys = mx.zeros((2, n, 16))
+            length = 4 * n + tail
+            k = mx.broadcast_to(
+                mx.arange(length)[None, None, :, None], (2, 1, length, 1)
+            )
+            args = (q, keys, attn.rope, length - 1, k, -k)
+            with patch.object(indexer, "_scores", return_value=scores):
+                attn.train()
+                expected = indexer.gather(*args)
+                attn.eval()
+                with (
+                    patch.object(mx, "argsort", side_effect=AssertionError),
+                    patch.object(mx, "sort", side_effect=AssertionError),
+                ):
+                    actual = indexer.gather(*args)
+            for a, b in zip(actual, expected):
+                self.assertEqual(a.shape, (2, 1, 2048 + tail, 1))
+                self.assertTrue(mx.array_equal(a, b), (n, tail))
+
+    @unittest.skipUnless(mx.metal.is_available(), "Requires Metal")
+    def test_topk_block_order(self):
+        for n in (4096, 40959, 40960, 65535, 65537):
+            counts = mx.array([0, 1, 511, 512, 513, n - 1, n, n, n])
+            scores = mx.random.uniform(shape=(2, counts.size, n), key=mx.random.key(9))
+            # Exercise tiles with no winners, ties across tiles and a short last tile.
+            scores[:, -3] = 0.0
+            scores[:, -2] = mx.floor(scores[:, -2] * 4)
+            scores[:, -1, -511:] = 2.0
+            expected = mx.where(mx.arange(n) < counts[:, None], -scores, mx.inf)
+            expected = mx.sort(mx.argsort(expected, axis=-1)[..., :512], axis=-1)
+            actual = select_blocks(scores, counts, 512)
+            self.assertTrue(mx.array_equal(actual, expected), n)
+
+    @unittest.skipUnless(mx.metal.is_available(), "Requires Metal")
+    def test_topk_prefill_paths(self):
+        attn = Attention(model_args(), 3)
+        indexer = attn.indexer
+        indexer.budget = 512
+        length, offset = 13, 16374
+        q = mx.random.normal((1, length, 32))
+        keys = mx.random.normal((1, (offset + length) // 4, 16))
+        ref_ids = indexer.token_ids(q, keys, attn.rope, offset)
+        ref_mask = indexer.mask(q, keys, attn.rope, offset)
+        attn.eval()
+        # The Metal selector already emits IDs in KV order.
+        with (
+            patch.object(indexer, "_prefill_topk", side_effect=AssertionError),
+            patch.object(mx, "sort", side_effect=AssertionError),
+        ):
+            ids = indexer.token_ids(q, keys, attn.rope, offset)
+            mask = indexer.mask(q, keys, attn.rope, offset)
+        self.assertTrue(mx.array_equal(ids, ref_ids))
+        self.assertTrue(mx.array_equal(mask, ref_mask))
 
     def test_selected_tokens(self):
         attn = Attention(model_args(), 3)
