@@ -29,6 +29,7 @@ class ModelArgs(BaseModelArgs):
     indexer_head_dim: int | None = None
     indexer_budget: int | None = None
     indexer_compress_ratio: int | None = None
+    sparse_prefill_fused: bool = False
 
     @classmethod
     def from_dict(cls, params):

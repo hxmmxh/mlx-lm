@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import mlx.core as mx
 
+from mlx_lm.kernels import sparse_attention
 from mlx_lm.models.cache import RotatingKVCache
 from mlx_lm.models.spark3 import Model, ModelArgs, layers
 from mlx_lm.models.spark3.layers import Attention
@@ -71,6 +72,23 @@ class TestSpark3Prefill(unittest.TestCase):
             attn(x, cache=RotatingKVCache(16))
             self.assertEqual(op.call_count, 4)
 
+    def test_selected_tokens(self):
+        attn = Attention(model_args(), 3)
+        indexer = attn.indexer
+        for offset, length in [(0, 19), (11, 6), (16374, 15)]:
+            # Ties must favor the first two complete blocks, even across groups.
+            q = mx.zeros((1, length, 32))
+            keys = mx.zeros((1, (offset + length) // 4, 16))
+            with patch.object(indexer, "_max_scores", 2 * keys.shape[1] * 3):
+                ids = indexer.token_ids(q, keys, attn.rope, offset)
+                mask = indexer.mask(q, keys, attn.rope, offset)
+            for row, end in enumerate(range(offset + 1, offset + length + 1)):
+                last = end // 4 * 4
+                expected = list(range(min(8, last))) + list(range(last, end))
+                self.assertEqual([t for t in ids[row].tolist() if t >= 0], expected)
+                visible = [i for i, keep in enumerate(mask[0, 0, row].tolist()) if keep]
+                self.assertEqual(visible, expected)
+
     def test_source_cache_only(self):
         model = Model(model_args())
         model.eval()
@@ -102,3 +120,49 @@ class TestSpark3Prefill(unittest.TestCase):
             a = model(ids[:, 21:], cache=cache)
             b = model(ids[:, 21:], cache=full)
             self.assertTrue(mx.allclose(a, b, atol=1e-4))
+
+    def test_dispatch_and_fallback(self):
+        # Use the shared layer to supply a long prefix without a large model.
+        attn = Attention(model_args(), 7)
+        attn.eval()
+        x = mx.random.normal((1, 512, 32))
+        k = mx.random.normal((1, 1, 4097, 64))
+        v = mx.random.normal(k.shape)
+        pooled = mx.random.normal((1, 1024, 16))
+        state = (k, v, pooled, 3585, "causal")
+        with (
+            patch.object(sparse_attention, "supports", return_value=True),
+            patch.object(
+                sparse_attention, "indexed_attention", return_value=None
+            ) as op,
+        ):
+            expected, _ = attn(x, shared_kv=state)
+            op.assert_not_called()
+            attn.sparse_prefill_fused = True
+            actual, _ = attn(x, shared_kv=state)
+            op.assert_called_once()
+            q, keys, values, ids, scale = op.call_args.args
+            self.assertEqual(q.shape, (2, 512, 64))
+            self.assertEqual(keys.shape, (1, 4097, 64))
+            self.assertEqual(ids.shape, (512, 12))
+            self.assertTrue(mx.array_equal(expected, actual))
+            attn.train()
+            attn(x, shared_kv=state)
+            op.assert_called_once()
+
+    def test_fused_shared_prefill(self):
+        if not sparse_attention.supports(2, 64, mx.float16, kv_heads=1):
+            self.skipTest("Requires a supported Metal GPU")
+        attn = Attention(model_args(sparse_prefill_fused=True), 7)
+        attn.set_dtype(mx.float16)
+        attn.eval()
+        x = mx.random.normal((1, 512, 32), dtype=mx.float16)
+        k = mx.random.normal((1, 1, 4097, 64), dtype=mx.float16)
+        v = mx.random.normal(k.shape, dtype=mx.float16)
+        pooled = mx.random.normal((1, 1024, 16))
+        state = (k, v, pooled, 3585, "causal")
+        with patch.object(attn.indexer, "mask", side_effect=AssertionError):
+            fused, _ = attn(x, shared_kv=state)
+        attn.sparse_prefill_fused = False
+        dense, _ = attn(x, shared_kv=state)
+        self.assertTrue(mx.allclose(fused, dense, atol=0.005, rtol=0.005))

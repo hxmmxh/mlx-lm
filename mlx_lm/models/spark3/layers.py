@@ -4,6 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from packaging.version import Version
 
+from mlx_lm.kernels import sparse_attention
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.models.cache import CacheList, RotatingKVCache
 from mlx_lm.models.spark3.config import ModelArgs
@@ -90,7 +91,7 @@ class Indexer(nn.Module):
             part = self._mask(
                 q[:, :, start : start + step], keys, offset + start, tokens
             )
-            mx.async_eval(part)
+            mx.eval(part)
             parts.append(part)
         return mx.concatenate(parts, axis=2)
 
@@ -113,25 +114,52 @@ class Indexer(nn.Module):
         order = mx.argsort(values, axis=-1)[..., :k]
         return mx.take_along_axis(ids, order, axis=-1)
 
-    def _mask(self, q, keys, offset, tokens):
-        L = q.shape[2]
-        scores = self._scores(q, keys)
-        # Rank only complete blocks. Stable sorting favors earlier blocks on ties.
-        positions = mx.arange(offset, offset + L)[:, None]
+    def _select_blocks(self, q, keys, offset, *, token_order=False):
+        positions = mx.arange(offset, offset + q.shape[2])[:, None]
         complete = (positions + 1) // self.ratio
-        visible = mx.arange(scores.shape[-1]) < complete
+        scores = self._scores(q, keys)
+        visible = mx.arange(keys.shape[-1]) < complete
         order = self._prefill_topk(mx.where(visible, -scores, mx.inf))
+        if token_order:
+            order = mx.sort(order, axis=-1)
+        return order, complete, positions
+
+    def _mask(self, q, keys, offset, tokens):
+        order, complete, positions = self._select_blocks(q, keys, offset)
+        # Include the open block before expanding the mask to token positions.
+        tail = mx.broadcast_to(complete, (*order.shape[:-1], 1))
+        ids = mx.concatenate([order, tail.astype(order.dtype)], axis=-1)
         selected = mx.put_along_axis(
-            mx.zeros_like(scores, dtype=mx.bool_),
-            order,
+            mx.zeros((*order.shape[:-1], keys.shape[-1] + 1), dtype=mx.bool_),
+            ids,
             mx.array(True),
             axis=-1,
         )
-        # The causal prefix of the unfinished block is always visible.
-        blocks = tokens // self.ratio
-        selected = mx.pad(selected, [(0, 0), (0, 0), (0, 1)])
-        mask = mx.take(selected, blocks, axis=-1) | (blocks == complete)
+        mask = mx.repeat(selected, self.ratio, axis=-1)[..., : tokens.size]
         return (mask & (tokens <= positions))[:, None]
+
+    def token_ids(self, q, keys, rope, offset):
+        # The fused kernel takes a single sequence and skips negative indices.
+        q, keys = self._prepare(q, keys, rope, offset)
+        width = keys.shape[-1] * q.shape[1]
+        step = max(1, self._max_scores // width)
+        parts = []
+        for start in range(0, q.shape[2], step):
+            order, complete, positions = self._select_blocks(
+                q[:, :, start : start + step], keys, offset + start, token_order=True
+            )
+            blocks = order[0].astype(mx.int32)
+            # Do not count a partial block twice when fewer than k blocks exist.
+            blocks = mx.where(blocks < complete, blocks, -1)
+            blocks = mx.concatenate([blocks, complete], axis=-1)
+            ids = blocks[..., None] * self.ratio + mx.arange(self.ratio)
+            ids = ids.reshape(blocks.shape[0], -1)
+            ids = mx.where((ids >= 0) & (ids <= positions), ids, -1)
+            # Release this score buffer before scheduling the next chunk.
+            if q.shape[2] > step:
+                mx.eval(ids)
+            parts.append(ids)
+        return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
 
 
 class Attention(nn.Module):
@@ -142,6 +170,7 @@ class Attention(nn.Module):
         self.n_kv_heads = args.num_key_value_heads
         self.head_dim = args.head_dim
         self.scale = self.head_dim**-0.5
+        self.sparse_prefill_fused = args.sparse_prefill_fused
         kind = args.layer_types[layer_idx]
         sliding = kind == "sliding_attention"
         self.window = args.sliding_window if sliding else None
@@ -232,23 +261,48 @@ class Attention(nn.Module):
         q = self.q_up_proj(self.q_down_layernorm(self.q_down_proj(x)))
         q = q.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
         q = self.rope(q, offset=offset)
+        output = None
         if pooled is not None:
             if isinstance(offset, mx.array):
                 raise ValueError("Spark3 sparse attention requires unpadded sequences")
             if L == 1:
                 k, v = self.indexer.gather(iq, pooled, self.rope, offset, k, v)
                 mask = None
-            else:
+            elif (
+                self.sparse_prefill_fused
+                and not self.training
+                and B == 1
+                and L >= 512
+                and not hasattr(cache, "bits")
+                and k.shape[2] > 4096
+                and sparse_attention.supports(
+                    self.n_heads,
+                    self.head_dim,
+                    q.dtype,
+                    k.dtype,
+                    v.dtype,
+                    kv_heads=self.n_kv_heads,
+                )
+            ):
+                ids = self.indexer.token_ids(iq, pooled, self.rope, offset)
+                output = sparse_attention.indexed_attention(
+                    q[0], k[0], v[0], ids, self.scale
+                )
+            if L > 1 and output is None:
                 mask = self.indexer.mask(iq, pooled, self.rope, offset)
-            # Pair heads with the same KV to avoid dense SDPA scratch at 512 rows.
-            if self.shared and L == 512 and self.n_heads % (2 * self.n_kv_heads) == 0:
-                q = q.reshape(B, -1, 2 * L, self.head_dim)
-                mask = mx.concatenate([mask, mask], axis=2)
+                # Pair heads with the same KV to avoid dense SDPA scratch.
+                if (
+                    self.shared
+                    and L == 512
+                    and self.n_heads % (2 * self.n_kv_heads) == 0
+                ):
+                    q = q.reshape(B, -1, 2 * L, self.head_dim)
+                    mask = mx.concatenate([mask, mask], axis=2)
         if native_window:
             output = mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.scale, mask="causal", window_size=self.window
             )
-        else:
+        elif output is None:
             output = scaled_dot_product_attention(
                 q, k, v, cache=cache, scale=self.scale, mask=mask
             )
