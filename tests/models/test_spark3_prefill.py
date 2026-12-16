@@ -9,6 +9,7 @@ from mlx_lm.kernels import sparse_attention
 from mlx_lm.models.cache import RotatingKVCache
 from mlx_lm.models.spark3 import Model, ModelArgs, layers
 from mlx_lm.models.spark3.layers import Attention
+from mlx_lm.models.spark3.score import prefill_scores
 from mlx_lm.models.spark3.topk import select_blocks
 
 
@@ -72,6 +73,36 @@ class TestSpark3Prefill(unittest.TestCase):
             attn(x, cache=RotatingKVCache(8, keep=1))
             attn(x, cache=RotatingKVCache(16))
             self.assertEqual(op.call_count, 4)
+
+    def test_score_fallback(self):
+        q = mx.zeros((1, 4, 16, 128))
+        k = mx.zeros((1, 128, 4096))
+        self.assertIsNone(prefill_scores(q[:, :, :1], k))
+        self.assertIsNone(prefill_scores(q[:, :2], k))
+        self.assertIsNone(prefill_scores(q, k[:, :, :-1]))
+        self.assertIsNone(prefill_scores(q, k.astype(mx.float16)))
+        with mx.stream(mx.cpu):
+            self.assertIsNone(prefill_scores(q, k))
+
+    @unittest.skipUnless(
+        sparse_attention.is_available(sparse_attention.TENSOR_OPS.name),
+        "Requires Metal TensorOps",
+    )
+    def test_fused_scores_and_selection(self):
+        indexer = Attention(model_args(), 3).indexer
+        indexer.budget = 512
+        indexer.eval()
+        for dtype in (mx.bfloat16, mx.float16, mx.float32):
+            # A strided slice with incomplete tiles on both axes.
+            q = mx.random.normal((1, 4, 19, 128), dtype=dtype, key=mx.random.key(1))
+            q = q[:, :, 1:-1]
+            keys = mx.random.normal((1, 4097, 128), key=mx.random.key(2)).swapaxes(1, 2)
+            ref = indexer._scores(q, keys)
+            self.assertTrue(mx.array_equal(prefill_scores(q, keys), ref))
+            with patch.object(indexer, "_scores", side_effect=AssertionError):
+                ids, complete, _ = indexer._select_blocks(q, keys, 4097 * 4 - 17)
+            expected = select_blocks(ref, complete[:, 0], 512)
+            self.assertTrue(mx.array_equal(ids, expected))
 
     def test_topk_fallback(self):
         scores = mx.zeros((1, 1, 4096))
@@ -147,6 +178,15 @@ class TestSpark3Prefill(unittest.TestCase):
             mask = indexer.mask(q, keys, attn.rope, offset)
         self.assertTrue(mx.array_equal(ids, ref_ids))
         self.assertTrue(mx.array_equal(mask, ref_mask))
+
+    def test_prefill_scores(self):
+        indexer = Attention(model_args(), 3).indexer
+        for heads in (2, 4):
+            q = mx.random.normal((2, heads, 17, 16), dtype=mx.float16)
+            keys = mx.random.normal((2, 129, 16)).swapaxes(1, 2)
+            scores = q.astype(mx.float32) @ keys[:, None]
+            expected = mx.maximum(scores, 0).sum(axis=1)
+            self.assertTrue(mx.array_equal(indexer._scores(q, keys), expected))
 
     def test_selected_tokens(self):
         attn = Attention(model_args(), 3)

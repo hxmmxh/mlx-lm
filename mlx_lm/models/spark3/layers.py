@@ -1,5 +1,7 @@
 # Copyright © 2026 MLX Contributors
 
+from functools import partial
+
 import mlx.core as mx
 import mlx.nn as nn
 from packaging.version import Version
@@ -8,11 +10,18 @@ from mlx_lm.kernels import sparse_attention
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.models.cache import CacheList, RotatingKVCache
 from mlx_lm.models.spark3.config import ModelArgs
+from mlx_lm.models.spark3.score import prefill_scores, supports_fused_scores
 from mlx_lm.models.spark3.topk import select_blocks
 
 __all__ = ["Attention", "Indexer", "MLP", "TransformerBlock"]
 
 _HAS_WINDOW_SDPA = Version(mx.__version__) >= Version("0.32.5")
+
+
+@partial(mx.compile, shapeless=True)
+def _sum_scores(a, b, c, d):
+    # Keep the four heads in reduction order without a full ReLU buffer.
+    return nn.relu(a) + nn.relu(b) + nn.relu(c) + nn.relu(d)
 
 
 class Indexer(nn.Module):
@@ -59,7 +68,10 @@ class Indexer(nn.Module):
         return q, keys.swapaxes(-1, -2)
 
     def _scores(self, q, keys):
-        return nn.relu(q.astype(mx.float32) @ keys[:, None]).sum(axis=1)
+        scores = q.astype(mx.float32) @ keys[:, None]
+        if q.shape[1] == 4 and q.shape[2] > 1 and mx.default_device() == mx.gpu:
+            return _sum_scores(*mx.split(scores, 4, axis=1))[:, 0]
+        return nn.relu(scores).sum(axis=1)
 
     def gather(self, q, keys, rope, offset, k, v):
         # At decode all complete blocks are visible. Keep them in token order.
@@ -123,7 +135,9 @@ class Indexer(nn.Module):
     def _select_blocks(self, q, keys, offset, *, token_order=False):
         positions = mx.arange(offset, offset + q.shape[2])[:, None]
         complete = (positions + 1) // self.ratio
-        scores = self._scores(q, keys)
+        scores = None if self.training else prefill_scores(q, keys)
+        if scores is None:
+            scores = self._scores(q, keys)
         if not self.training:
             blocks = select_blocks(scores, complete[:, 0], self.budget)
             if blocks is not None:
@@ -152,7 +166,9 @@ class Indexer(nn.Module):
     def token_ids(self, q, keys, rope, offset):
         # The fused kernel takes a single sequence and skips negative indices.
         q, keys = self._prepare(q, keys, rope, offset)
-        width = keys.shape[-1] * q.shape[1]
+        # Fused scoring stores one FP32 value per block across all four heads.
+        fused = not self.training and supports_fused_scores(q, keys)
+        width = keys.shape[-1] * (1 if fused else q.shape[1])
         step = max(1, self._max_scores // width)
         parts = []
         for start in range(0, q.shape[2], step):
