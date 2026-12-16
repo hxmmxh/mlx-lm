@@ -2,12 +2,15 @@
 
 import mlx.core as mx
 import mlx.nn as nn
+from packaging.version import Version
 
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.models.cache import CacheList, RotatingKVCache
 from mlx_lm.models.spark3.config import ModelArgs
 
 __all__ = ["Attention", "Indexer", "MLP", "TransformerBlock"]
+
+_HAS_WINDOW_SDPA = Version(mx.__version__) >= Version("0.32.5")
 
 
 class Indexer(nn.Module):
@@ -169,6 +172,22 @@ class Attention(nn.Module):
 
     def __call__(self, x, cache=None, shared_kv=None, *, kv_only=False):
         B, L, _ = x.shape
+        # Native causal SDPA aligns the last query with the last key.
+        native_window = (
+            self.window is not None
+            and L > self.window
+            and _HAS_WINDOW_SDPA
+            and not self.training
+            and B == 1
+            and (
+                cache is None
+                or (
+                    type(cache) is RotatingKVCache
+                    and cache.keep == 0
+                    and cache.max_size == self.window
+                )
+            )
+        )
         if self.indexer is not None:
             iq, ik = mx.split(
                 self.indexer.index_qk_proj(x), [-self.indexer.dim], axis=-1
@@ -183,9 +202,11 @@ class Attention(nn.Module):
                 offset = mx.array(offset)
             # The first late window has an absolute offset but no stored prefix.
             empty = isinstance(cache, RotatingKVCache) and cache.empty()
-            mask = create_attention_mask(
-                x, None if empty else cache, window_size=self.window
-            )
+            mask = None
+            if not native_window:
+                mask = create_attention_mask(
+                    x, None if empty else cache, window_size=self.window
+                )
             k = self.k_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
             v = self.v_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
             k = self.rope(k, offset=offset)
@@ -223,9 +244,15 @@ class Attention(nn.Module):
             if self.shared and L == 512 and self.n_heads % (2 * self.n_kv_heads) == 0:
                 q = q.reshape(B, -1, 2 * L, self.head_dim)
                 mask = mx.concatenate([mask, mask], axis=2)
-        output = scaled_dot_product_attention(
-            q, k, v, cache=cache, scale=self.scale, mask=mask
-        ).reshape(B, self.n_heads, L, self.head_dim)
+        if native_window:
+            output = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=self.scale, mask="causal", window_size=self.window
+            )
+        else:
+            output = scaled_dot_product_attention(
+                q, k, v, cache=cache, scale=self.scale, mask=mask
+            )
+        output = output.reshape(B, self.n_heads, L, self.head_dim)
         gates = mx.sigmoid(self.g_proj(x).astype(mx.float32)).astype(output.dtype)
         output = output.transpose(0, 2, 1, 3) * gates[..., None]
         return self.out_proj(output.reshape(B, L, -1)), shared_kv

@@ -5,7 +5,9 @@ from unittest.mock import patch
 
 import mlx.core as mx
 
-from mlx_lm.models.spark3 import Model, ModelArgs
+from mlx_lm.models.cache import RotatingKVCache
+from mlx_lm.models.spark3 import Model, ModelArgs, layers
+from mlx_lm.models.spark3.layers import Attention
 
 
 def model_args(**kwargs):
@@ -31,6 +33,44 @@ def model_args(**kwargs):
 
 
 class TestSpark3Prefill(unittest.TestCase):
+    def test_window_prefill(self):
+        attn = Attention(model_args(), 0)
+        attn.eval()
+        cache = RotatingKVCache(8)
+        reference = RotatingKVCache(8)
+        sdpa = mx.fast.scaled_dot_product_attention
+        for length in (16, 16, 15, 8, 1):
+            x = mx.random.normal((1, length, 32))
+            with patch.object(layers, "_HAS_WINDOW_SDPA", False):
+                expected, _ = attn(x, cache=reference)
+            with patch.object(
+                mx.fast, "scaled_dot_product_attention", wraps=sdpa
+            ) as op:
+                actual, _ = attn(x, cache=cache)
+                op.assert_called_once()
+                if layers._HAS_WINDOW_SDPA and length > 8:
+                    self.assertEqual(op.call_args.kwargs["window_size"], 8)
+                    self.assertEqual(op.call_args.kwargs["mask"], "causal")
+                else:
+                    self.assertNotIn("window_size", op.call_args.kwargs)
+            self.assertTrue(mx.allclose(actual, expected, atol=1e-5))
+            self.assertEqual(cache.offset, reference.offset)
+
+    def test_window_fallback(self):
+        attn = Attention(model_args(), 0)
+        x = mx.random.normal((1, 16, 32))
+        with patch.object(
+            layers,
+            "scaled_dot_product_attention",
+            wraps=layers.scaled_dot_product_attention,
+        ) as op:
+            attn(x)
+            attn.eval()
+            attn(mx.concatenate([x, x]))
+            attn(x, cache=RotatingKVCache(8, keep=1))
+            attn(x, cache=RotatingKVCache(16))
+            self.assertEqual(op.call_count, 4)
+
     def test_source_cache_only(self):
         model = Model(model_args())
         model.eval()
