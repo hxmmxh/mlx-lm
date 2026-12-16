@@ -8,7 +8,7 @@ from packaging.version import Version
 
 from mlx_lm.kernels import sparse_attention
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
-from mlx_lm.models.cache import CacheList, RotatingKVCache
+from mlx_lm.models.cache import ArraysCache, CacheList, RotatingKVCache
 from mlx_lm.models.spark3.config import ModelArgs
 from mlx_lm.models.spark3.score import prefill_scores, supports_fused_scores
 from mlx_lm.models.spark3.topk import select_blocks
@@ -16,6 +16,40 @@ from mlx_lm.models.spark3.topk import select_blocks
 __all__ = ["Attention", "Indexer", "MLP", "TransformerBlock"]
 
 _HAS_WINDOW_SDPA = Version(mx.__version__) >= Version("0.32.5")
+_INDEX_KEY_STEP = 256
+
+
+def _append_index_keys(state, new, start):
+    """Keep spare capacity private so cache state contains only complete blocks."""
+    batch, blocks, dim = new.shape
+    end = start + blocks
+    buf, view = getattr(state, "_spark3_index_storage", (None, None))
+    # Filtering or restoring a cache can replace the visible keys.
+    if (
+        buf is not None
+        and view is state[0]
+        and end <= buf.shape[1]
+        and buf.shape[0] == batch
+        and buf.shape[2] == dim
+        and buf.dtype == new.dtype
+    ):
+        # Drop the old view so MLX can reuse the buffer for this update.
+        state[0] = None
+        state._spark3_index_storage = (None, None)
+        del view
+        buf[:, start:end, :] = new
+    else:
+        parts = [state[0], new] if start else [new]
+        padding = -end % _INDEX_KEY_STEP
+        if padding:
+            parts.append(mx.zeros((batch, padding, dim), dtype=new.dtype))
+        buf = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+    if end == buf.shape[1]:
+        state._spark3_index_storage = (None, None)
+        return buf
+    keys = buf[:, :end, :]
+    state._spark3_index_storage = (buf, keys)
+    return keys
 
 
 @partial(mx.compile, shapeless=True)
@@ -55,7 +89,11 @@ class Indexer(nn.Module):
             new = rope(new.reshape(-1, 1, 1, D), offset=starts).reshape(B, blocks, D)
             # Convert once after RoPE, preserving its original rounding.
             new = new.astype(mx.float32)
-            keys = new if keys is None else mx.concatenate([keys, new], axis=1)
+            if isinstance(state, ArraysCache) and not self.training:
+                del keys
+                keys = _append_index_keys(state, new, start)
+            else:
+                keys = new if keys is None else mx.concatenate([keys, new], axis=1)
         if state is not None:
             state[0] = keys
             state[1] = mx.contiguous(raw[:, -rem:]) if rem else None

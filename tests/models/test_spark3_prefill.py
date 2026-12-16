@@ -6,7 +6,7 @@ from unittest.mock import patch
 import mlx.core as mx
 
 from mlx_lm.kernels import sparse_attention
-from mlx_lm.models.cache import RotatingKVCache
+from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 from mlx_lm.models.spark3 import Model, ModelArgs, layers
 from mlx_lm.models.spark3.layers import Attention
 from mlx_lm.models.spark3.score import prefill_scores
@@ -36,6 +36,54 @@ def model_args(**kwargs):
 
 
 class TestSpark3Prefill(unittest.TestCase):
+    def test_index_cache_growth(self):
+        attn = Attention(model_args(), 3)
+        attn.eval()
+        cache = ArraysCache(2)
+        reference = [None, None]
+        pool = attn.indexer.pool
+        total = 0
+        # Complete a partial block, fill a page, then cross multiple pages.
+        for length in (3, 1, 5, 1011, 4, 1, 3, 2048):
+            raw = mx.random.normal((1, length, 16), dtype=mx.bfloat16)
+            expected = pool(raw, attn.rope, reference)
+            actual = pool(raw, attn.rope, cache)
+            total += length
+            self.assertEqual(actual is None, expected is None)
+            for a, b in zip(cache, reference):
+                if b is None:
+                    self.assertIsNone(a)
+                else:
+                    self.assertTrue(mx.array_equal(a, b))
+            if cache[0] is not None:
+                self.assertEqual(cache[0].shape, (1, total // 4, 16))
+                self.assertEqual(cache[0].dtype, mx.float32)
+                buf, _ = cache._spark3_index_storage
+                if (total // 4) % 256:
+                    self.assertEqual(buf.shape[1], (total // 4 + 255) // 256 * 256)
+                else:
+                    self.assertIsNone(buf)
+
+    def test_index_cache_reuse_and_restore(self):
+        attn = Attention(model_args(), 3)
+        attn.eval()
+        pool = attn.indexer.pool
+        cache = ArraysCache(2)
+        raw = mx.random.normal((2, 12, 16))
+        initial = pool(raw, attn.rope, cache)
+        more = mx.random.normal((2, 4, 16))
+        with patch.object(mx, "concatenate", side_effect=AssertionError):
+            pool(more, attn.rope, cache)
+        self.assertTrue(mx.array_equal(initial, cache[0][:, :3]))
+
+        # Reordering rows preserves the shape but invalidates the old buffer.
+        cache.filter(mx.array([1, 0]))
+        restored = ArraysCache.from_state((list(cache.cache), None, None))
+        ref = pool(more, attn.rope, restored)
+        self.assertTrue(mx.array_equal(pool(more, attn.rope, cache), ref))
+        cache.state = ArraysCache(2).state
+        self.assertTrue(mx.array_equal(pool(raw, attn.rope, cache), initial))
+
     def test_window_prefill(self):
         attn = Attention(model_args(), 0)
         attn.eval()
