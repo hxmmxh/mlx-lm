@@ -69,6 +69,15 @@ class Spark3Model(nn.Module):
         shared_kv = None
         for i, layer in enumerate(self.layers):
             c = None if layer.self_attn.shared else next(caches)
+            # Earlier chunks only update the source KV, including its index keys.
+            if (
+                i == self.source
+                and isinstance(cache, Spark3Cache)
+                and cache.remaining >= h.shape[1] + cache.window
+            ):
+                layer.self_attn(layer.input_layernorm(h), c, kv_only=True)
+                cache.remaining -= h.shape[1]
+                return None
             h, kv = layer(h, c, shared_kv)
             if i == self.source:
                 shared_kv = kv

@@ -167,10 +167,8 @@ class Attention(nn.Module):
             rotary_dim, base=rope.get("rope_theta", 10000), traditional=False
         )
 
-    def __call__(self, x, cache=None, shared_kv=None):
+    def __call__(self, x, cache=None, shared_kv=None, *, kv_only=False):
         B, L, _ = x.shape
-        q = self.q_up_proj(self.q_down_layernorm(self.q_down_proj(x)))
-        q = q.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
         if self.indexer is not None:
             iq, ik = mx.split(
                 self.indexer.index_qk_proj(x), [-self.indexer.dim], axis=-1
@@ -208,6 +206,10 @@ class Attention(nn.Module):
         else:
             k, v, pooled, offset, mask = shared_kv
 
+        if kv_only:
+            return
+        q = self.q_up_proj(self.q_down_layernorm(self.q_down_proj(x)))
+        q = q.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
         q = self.rope(q, offset=offset)
         if pooled is not None:
             if isinstance(offset, mx.array):
