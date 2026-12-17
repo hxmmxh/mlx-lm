@@ -5,7 +5,7 @@ import argparse
 import mlx.core as mx
 
 from .cli_ui import ChatUI
-from .generate import stream_generate
+from .generate import add_ced_prefill_arg, stream_generate
 from .models.cache import make_prompt_cache
 from .sample_utils import make_sampler
 from .utils import load, sharded_load
@@ -93,6 +93,7 @@ def setup_arg_parser():
         action="store_true",
         help="Use pipelining instead of tensor parallelism",
     )
+    add_ced_prefill_arg(parser)
     return parser
 
 
@@ -163,6 +164,7 @@ def main():
                 ),
                 prompt_cache=prompt_cache,
                 prefill_step_size=args.prefill_step_size,
+                ced_prefill_mode=args.ced_prefill_mode,
             ):
                 ui.stream_token(response.text)
                 last_response = response

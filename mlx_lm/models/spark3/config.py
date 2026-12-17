@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from mlx_lm.models.base import BaseModelArgs
 
+from .vision import VisionArgs
+
 __all__ = ["ModelArgs"]
 
 
@@ -30,6 +32,9 @@ class ModelArgs(BaseModelArgs):
     indexer_budget: int | None = None
     indexer_compress_ratio: int | None = None
     sparse_prefill_fused: bool = False
+    kv_consumer_layers: list[int] | None = None
+    vision_config: dict | VisionArgs | None = None
+    image_token_id: int | None = None
 
     @classmethod
     def from_dict(cls, params):
@@ -80,10 +85,37 @@ class ModelArgs(BaseModelArgs):
             self.kv_source_layer_ids = self.kv_source_layer_ids[0]
         source = self.kv_source_layer_ids
         if source is not None and (
-            not 0 <= source < self.num_hidden_layers
+            type(source) is not int
+            or not 0 <= source < self.num_hidden_layers
             or self.layer_types[source] != "full_attention"
         ):
             raise ValueError("Spark3 KV source must be a full attention layer")
+        consumers = [
+            i
+            for i, kind in enumerate(self.layer_types)
+            if source is not None and i > source and kind == "full_attention"
+        ]
+        if self.kv_consumer_layers is not None and (
+            self.kv_consumer_layers != consumers
+            or any(type(i) is not int for i in self.kv_consumer_layers)
+        ):
+            raise ValueError(
+                "kv_consumer_layers must list all full attention layers after the KV source"
+            )
+        self.kv_consumer_layers = consumers
+        if self.vision_config is not None:
+            if isinstance(self.vision_config, dict):
+                config = dict(self.vision_config)
+                config.setdefault("out_hidden_size", self.hidden_size)
+                self.vision_config = VisionArgs.from_dict(config)
+            if self.vision_config.out_hidden_size != self.hidden_size:
+                raise ValueError("vision out_hidden_size must equal text hidden_size")
+            if type(self.image_token_id) is not int:
+                raise ValueError("vision requires an integer image_token_id")
+            if self.image_token_id >= self.vocab_size:
+                raise ValueError(
+                    "image_token_id must be inside the vocabulary or negative"
+                )
         if self.rope_parameters is None:
             self.rope_parameters = {
                 "full_attention": {

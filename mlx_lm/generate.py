@@ -65,6 +65,15 @@ def str2bool(string):
     return string.lower() not in ["false", "f"]
 
 
+def add_ced_prefill_arg(parser):
+    parser.add_argument(
+        "--ced-prefill-mode",
+        choices=("tail", "layerwise"),
+        default="tail",
+        help="Spark3 CED prefill: replay the last window (default) or run all layers.",
+    )
+
+
 def setup_arg_parser():
     """Set up and return the argument parser."""
     parser = argparse.ArgumentParser(description="LLM inference script")
@@ -188,6 +197,7 @@ def setup_arg_parser():
         help="Set the maximum key-value cache size",
         default=None,
     )
+    add_ced_prefill_arg(parser)
     parser.add_argument(
         "--prefill-step-size",
         type=int,
@@ -332,6 +342,7 @@ def generate_step(
     max_kv_size: Optional[int] = None,
     prompt_cache: Optional[Any] = None,
     prefill_step_size: int = 2048,
+    ced_prefill_mode: Literal["tail", "layerwise"] = "tail",
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
     quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
@@ -356,6 +367,8 @@ def generate_step(
         prompt_cache (List[Any], optional): A pre-computed prompt cache. Note, if
           provided, the cache will be updated in place.
         prefill_step_size (int): Step size for processing the prompt.
+        ced_prefill_mode (str): Spark3 CED window replay ("tail") or full
+          forward for pretrained models ("layerwise").
         kv_bits (int, optional): Number of bits to use for KV cache quantization.
           None implies no cache quantization. Default: ``None``.
         kv_group_size (int): Group size for KV cache quantization. Default: ``64``.
@@ -391,6 +404,10 @@ def generate_step(
             model,
             max_kv_size=max_kv_size,
         )
+
+    original_cache = prompt_cache
+    if hasattr(model, "restore_prompt_cache"):
+        prompt_cache = model.restore_prompt_cache(prompt_cache)
 
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
 
@@ -443,7 +460,13 @@ def generate_step(
         total_prompt_tokens = (
             len(input_embeddings) if input_embeddings is not None else len(prompt)
         )
-        if hasattr(prompt_cache, "prompt_length"):
+        if hasattr(prompt_cache, "prepare_prefill"):
+            prompt_cache.prepare_prefill(
+                total_prompt_tokens, prefill_step_size, ced_prefill_mode
+            )
+        elif ced_prefill_mode != "tail":
+            raise ValueError("ced_prefill_mode requires a Spark3 CED prompt cache")
+        elif hasattr(prompt_cache, "prompt_length"):
             prompt_cache.prompt_length = total_prompt_tokens
         prompt_processed_tokens = 0
         prompt_progress_callback(prompt_processed_tokens, total_prompt_tokens)
@@ -476,6 +499,9 @@ def generate_step(
             mx.clear_cache()
 
         y, logprobs = _step(input_tokens=prompt, input_embeddings=input_embeddings)
+        if original_cache is not prompt_cache:
+            # Prefill can replace individual layers in a restored legacy list.
+            original_cache[:] = prompt_cache
         mx.async_eval(y, logprobs)
 
         n = 0
@@ -735,6 +761,8 @@ def stream_generate(
             (token, logprobs, False) for token, logprobs in token_generator
         )
     else:
+        if kwargs.pop("ced_prefill_mode", "tail") != "tail":
+            raise ValueError("Speculative decoding does not support CED prefill modes")
         kwargs.pop("max_kv_size", None)
         kwargs.pop("prompt_progress_callback", None)
         if kwargs.pop("input_embeddings", None) is not None:
@@ -2200,15 +2228,25 @@ def main():
         processor = load_processor(config)
         if processor is None:
             raise ValueError(f"The model {model_path} does not take images.")
-        from PIL import Image
+        from PIL import Image, ImageOps
 
-        images = [np.asarray(Image.open(f).convert("RGB")) for f in args.image]
+        images = []
+        for path in args.image:
+            with Image.open(path) as image:
+                images.append(np.asarray(ImageOps.exif_transpose(image).convert("RGB")))
         prompt, media_inputs = processor(prompt, images=images)
     else:
         media_inputs = {}
     prompt = tokenizer.encode(prompt, add_special_tokens=not use_chat_template)
 
-    if media_inputs:
+    if media_inputs and hasattr(model, "prepare_image_prompt"):
+        if using_cache:
+            raise ValueError("Image prompts require a fresh prompt cache")
+        prepared = model.prepare_image_prompt(mx.array(prompt), **media_inputs)
+        input_embeddings = prepared["input_embeddings"]
+        prompt_cache = prepared["prompt_cache"]
+        using_cache = True
+    elif media_inputs:
         input_embeddings = model.embed_inputs(mx.array(prompt), **media_inputs)
         # The prefill runs on another stream: compute the media rows first.
         mx.eval(input_embeddings)
@@ -2240,6 +2278,7 @@ def main():
         sampler=sampler,
         max_kv_size=args.max_kv_size,
         prefill_step_size=args.prefill_step_size,
+        ced_prefill_mode=args.ced_prefill_mode,
         prompt_cache=prompt_cache if using_cache else None,
         kv_bits=args.kv_bits,
         kv_group_size=args.kv_group_size,

@@ -58,6 +58,79 @@ model with the `--model` flag. Thousands are available in the
 [MLX Community](https://huggingface.co/mlx-community) Hugging Face
 organization.
 
+### Spark X3 CED prefill
+
+Single-prompt generation defaults to `tail`. After the shared KV source, the
+model rebuilds each sliding window from the last window of prompt tokens,
+including the final prompt token. If the prefill step is smaller than the
+window, the model processes all chunks in order.
+
+For pretraining checkpoints, select `layerwise` to process every prompt token
+through all layers. Both modes share global KV and QSA index keys. Each sliding
+layer keeps its own KV cache.
+
+```bash
+python -m mlx_lm generate --model /path/to/Spark-X3 --prompt "Hello" --ced-prefill-mode layerwise
+```
+
+The same option is available in `chat`, `cache_prompt` and single-sequence
+`benchmark`. In Python, pass `ced_prefill_mode="layerwise"` to `generate`,
+`stream_generate` or `generate_step`.
+
+#### Native Hulk2 4B QSA checkpoints
+
+Load the original checkpoint directly. The loader uses each layer's weight
+names to select the MLP and QSA projections independently. It does not need
+`hulk2_config`. Text layers use FP32 residuals and tanh GELU. The loader
+converts older QSA norm scales to FP32 offsets.
+
+`vision_config` enables the vision tower, which uses exact GELU and a two-frame
+projection. For 16×16 RGB patches, the projection requires 1536 input features.
+For text-only inference with older 768-feature single-frame weights, use
+`mlx_lm.load(path, model_config={"vision_config": None})` to skip the vision tower.
+
+For a pretraining checkpoint, use a completion prompt and disable the chat
+template.
+
+```bash
+python -m mlx_lm generate --model /path/to/4b_qsa_iter_100_1216 \
+    --ignore-chat-template --ced-prefill-mode layerwise --temp 0 \
+    --image /path/to/temple.jpg --max-tokens 24 \
+    --prompt '<｜start▁of▁sentence｜><｜vision▁start｜><｜image▁pad｜><｜vision▁end｜>问题：图中所示建筑名称为？\n答案：'
+```
+
+For text, omit `--image` and the vision markers. For one or more still
+images, install Pillow and use one image marker per image. If the prompt
+contains no markers, the processor inserts them at the start, after the
+optional beginning-of-sequence token. Image prompts need a fresh cache so
+the image coordinates stay with their embeddings during prefill and decode.
+The CLI applies EXIF orientation before processing images.
+
+For text continuation, `save_prompt_cache` and `load_prompt_cache` preserve
+the CED window state and image coordinates. Older text caches still work.
+Rebuild older image caches from the original images and prompt because
+those files lack the three-axis positions.
+
+The default `mlx_lm.convert` quantization policy preserves the vision tower,
+attention gates, and QSA projections at model precision. Native QSA norm
+offsets stay in FP32. The converted model retains its vision configuration.
+
+```python
+import mlx.core as mx
+from mlx_lm import generate, load
+from mlx_lm.processors import load_processor
+
+model, tokenizer, config = load("/path/to/4b_qsa_iter_100_1216", return_config=True)
+processor = load_processor(config)
+prompt, media = processor(
+    "<｜start▁of▁sentence｜>问题：图中所示建筑名称为？\n答案：",
+    images=["/path/to/temple.jpg"],
+)
+ids = mx.array(tokenizer.encode(prompt, add_special_tokens=False))
+inputs = model.prepare_image_prompt(ids, **media)
+print(generate(model, tokenizer, ids, max_tokens=24, ced_prefill_mode="layerwise", **inputs))
+```
+
 ### Python API
 
 You can use `mlx-lm` as a module:

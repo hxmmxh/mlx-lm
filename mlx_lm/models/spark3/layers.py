@@ -10,7 +10,12 @@ from mlx_lm.kernels import sparse_attention
 from mlx_lm.layers.attention import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.models.cache import ArraysCache, CacheList, RotatingKVCache
 from mlx_lm.models.spark3.config import ModelArgs
-from mlx_lm.models.spark3.score import prefill_scores, supports_fused_scores
+from mlx_lm.models.spark3.mrope import MultimodalRoPE
+from mlx_lm.models.spark3.score import (
+    decode_scores,
+    prefill_scores,
+    supports_fused_scores,
+)
 from mlx_lm.models.spark3.topk import select_blocks
 
 __all__ = ["Attention", "Indexer", "MLP", "TransformerBlock"]
@@ -61,16 +66,58 @@ def _sum_scores(a, b, c, d):
 class Indexer(nn.Module):
     _max_scores = 1 << 25
 
-    def __init__(self, args: ModelArgs):
+    def __init__(self, args: ModelArgs, *, consumer=False, fused_qk=False):
         super().__init__()
         self.dim = args.indexer_head_dim
+        self._four_head = (args.indexer_n_heads, self.dim) == (4, 128)
         self.ratio = args.indexer_compress_ratio
         self.budget = args.indexer_budget // self.ratio
-        self.index_qk_proj = nn.Linear(
-            args.hidden_size, (args.indexer_n_heads + 1) * self.dim, bias=False
-        )
-        self.q_layernorm = nn.RMSNorm(self.dim, eps=args.rms_norm_eps)
-        self.k_layernorm = nn.RMSNorm(self.dim, eps=args.rms_norm_eps)
+        self.eps = args.rms_norm_eps
+        self.q_norm = mx.zeros(self.dim, dtype=mx.float32)
+        if not consumer:
+            self.k_norm = mx.zeros(self.dim, dtype=mx.float32)
+        if fused_qk:
+            self.index_qk_proj = nn.Linear(
+                args.hidden_size, (args.indexer_n_heads + 1) * self.dim, bias=False
+            )
+        else:
+            self.linear_q = nn.Linear(
+                args.hidden_size, args.indexer_n_heads * self.dim, bias=False
+            )
+            if not consumer:
+                self.linear_k = nn.Linear(args.hidden_size, self.dim, bias=False)
+
+    def _norm(self, x, *, query):
+        gamma = self.q_norm if query else self.k_norm
+        scale = gamma.astype(mx.float32) + 1.0
+        return mx.fast.rms_norm(x, scale, self.eps).astype(x.dtype)
+
+    def project_owner(self, x):
+        if hasattr(self, "index_qk_proj"):
+            return mx.split(self.index_qk_proj(x), [-self.dim], axis=-1)
+        return None, self.linear_k(x)
+
+    def project_queries(self, x):
+        """Read only the query rows when the layer reuses index keys."""
+        if hasattr(self, "linear_q"):
+            return self.linear_q(x)
+        proj = self.index_qk_proj
+        if type(proj) is nn.Linear:
+            return x @ proj.weight[: -self.dim].T
+        if type(proj) is nn.QuantizedLinear:
+            biases = proj.get("biases")
+            return mx.quantized_matmul(
+                x,
+                proj.weight[: -self.dim],
+                scales=proj.scales[: -self.dim],
+                biases=None if biases is None else biases[: -self.dim],
+                transpose=True,
+                group_size=proj.group_size,
+                bits=proj.bits,
+                mode=proj.mode,
+            )
+        # Keep adapter and custom projection behavior.
+        return proj(x)[..., : -self.dim]
 
     def pool(self, raw, rope, state=None):
         # Keep one rotated key per complete block and the unfinished raw suffix.
@@ -84,11 +131,22 @@ class Indexer(nn.Module):
         if blocks:
             start = 0 if keys is None else keys.shape[1]
             new = raw[:, : N - rem].reshape(B, blocks, self.ratio, D)
-            new = self.k_layernorm(new.astype(mx.float32).mean(2).astype(raw.dtype))
+            new = self._norm(
+                new.astype(mx.float32).mean(2).astype(raw.dtype), query=False
+            )
             starts = mx.tile((mx.arange(blocks) + start) * self.ratio, B)
             new = rope(new.reshape(-1, 1, 1, D), offset=starts).reshape(B, blocks, D)
-            # Convert once after RoPE, preserving its original rounding.
-            new = new.astype(mx.float32)
+            # Decode can read the original BF16 RoPE output without a full-cache cast.
+            if not (
+                self._four_head
+                and B == 1
+                and new.dtype == mx.bfloat16
+                and isinstance(state, ArraysCache)
+                and not self.training
+                and mx.default_device() == mx.gpu
+                and sparse_attention.is_available(sparse_attention.TENSOR_OPS.name)
+            ):
+                new = new.astype(mx.float32)
             if isinstance(state, ArraysCache) and not self.training:
                 del keys
                 keys = _append_index_keys(state, new, start)
@@ -101,12 +159,14 @@ class Indexer(nn.Module):
 
     def _prepare(self, q, keys, rope, offset):
         B, L, _ = q.shape
-        q = self.q_layernorm(q.reshape(B, L, -1, self.dim))
+        if L > 1 and keys.dtype != mx.float32:
+            keys = keys.astype(mx.float32)
+        q = self._norm(q.reshape(B, L, -1, self.dim), query=True)
         q = rope(q.transpose(0, 2, 1, 3), offset=offset)
         return q, keys.swapaxes(-1, -2)
 
     def _scores(self, q, keys):
-        scores = q.astype(mx.float32) @ keys[:, None]
+        scores = q.astype(mx.float32) @ keys[:, None].astype(mx.float32)
         if q.shape[1] == 4 and q.shape[2] > 1 and mx.default_device() == mx.gpu:
             return _sum_scores(*mx.split(scores, 4, axis=1))[:, 0]
         return nn.relu(scores).sum(axis=1)
@@ -114,7 +174,9 @@ class Indexer(nn.Module):
     def gather(self, q, keys, rope, offset, k, v):
         # At decode all complete blocks are visible. Keep them in token order.
         q, keys = self._prepare(q, keys, rope, offset)
-        scores = self._scores(q, keys)
+        scores = None if self.training else decode_scores(q, keys)
+        if scores is None:
+            scores = self._scores(q, keys)
         blocks = None if self.training else select_blocks(scores, None, self.budget)
         if blocks is None:
             order = mx.argsort(-scores[:, 0], axis=-1)
@@ -239,8 +301,7 @@ class Attention(nn.Module):
         kind = args.layer_types[layer_idx]
         sliding = kind == "sliding_attention"
         self.window = args.sliding_window if sliding else None
-        source = args.kv_source_layer_ids
-        self.shared = not sliding and source is not None and layer_idx > source
+        self.shared = layer_idx in args.kv_consumer_layers
 
         self.q_down_proj = nn.Linear(dim, args.q_lora_rank, bias=False)
         self.q_down_layernorm = nn.RMSNorm(args.q_lora_rank, eps=args.rms_norm_eps)
@@ -252,7 +313,11 @@ class Attention(nn.Module):
             self.v_proj = nn.Linear(dim, self.n_kv_heads * self.head_dim, bias=False)
         self.g_proj = nn.Linear(dim, self.n_heads, bias=False)
         self.out_proj = nn.Linear(self.n_heads * self.head_dim, dim, bias=False)
-        self.indexer = Indexer(args) if args.indexer_n_heads and not sliding else None
+        self.indexer = (
+            Indexer(args, consumer=self.shared)
+            if args.indexer_n_heads and not sliding
+            else None
+        )
 
         # All three mRoPE axes use the same position for text.
         params = args.rope_parameters
@@ -264,8 +329,22 @@ class Attention(nn.Module):
             rotary_dim, base=rope.get("rope_theta", 10000), traditional=False
         )
 
-    def __call__(self, x, cache=None, shared_kv=None, *, kv_only=False):
+        self.mrope = None
+        if "mrope_section" in rope:
+            self.mrope = MultimodalRoPE(
+                rotary_dim,
+                rope.get("rope_theta", 10000),
+                rope["mrope_section"],
+                rope.get("mrope_interleaved", False),
+            )
+
+    def __call__(self, x, cache=None, shared_kv=None, *, kv_only=False, positions=None):
         B, L, _ = x.shape
+        rope = self.rope
+        if positions is not None:
+            if self.mrope is None or B != 1:
+                raise ValueError("Spark3 images require one prompt with mRoPE")
+            rope = partial(self.mrope, positions=positions)
         # Native causal SDPA aligns the last query with the last key.
         native_window = (
             self.window is not None
@@ -282,12 +361,9 @@ class Attention(nn.Module):
                 )
             )
         )
-        if self.indexer is not None:
-            iq, ik = mx.split(
-                self.indexer.index_qk_proj(x), [-self.indexer.dim], axis=-1
-            )
-
         if not self.shared:
+            if self.indexer is not None:
+                iq, ik = self.indexer.project_owner(x)
             index = None
             if isinstance(cache, CacheList):
                 cache, index = cache[0], cache[1]
@@ -303,7 +379,7 @@ class Attention(nn.Module):
                 )
             k = self.k_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
             v = self.v_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-            k = self.rope(k, offset=offset)
+            k = rope(k, offset=offset)
             # Plain KV caches retain raw index keys for arbitrary prompt trimming.
             store_raw = self.indexer is not None and index is None and cache is not None
             if store_raw:
@@ -316,7 +392,7 @@ class Attention(nn.Module):
                 if store_raw:
                     ik = k[:, 0, :, self.head_dim :]
                     k = k[..., : self.head_dim]
-                pooled = self.indexer.pool(ik, self.rope, index)
+                pooled = self.indexer.pool(ik, rope, index)
             shared_kv = k, v, pooled, offset, mask
         else:
             k, v, pooled, offset, mask = shared_kv
@@ -325,13 +401,15 @@ class Attention(nn.Module):
             return
         q = self.q_up_proj(self.q_down_layernorm(self.q_down_proj(x)))
         q = q.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
-        q = self.rope(q, offset=offset)
+        q = rope(q, offset=offset)
         output = None
         if pooled is not None:
             if isinstance(offset, mx.array):
                 raise ValueError("Spark3 sparse attention requires unpadded sequences")
+            if self.shared or iq is None:
+                iq = self.indexer.project_queries(x)
             if L == 1:
-                k, v = self.indexer.gather(iq, pooled, self.rope, offset, k, v)
+                k, v = self.indexer.gather(iq, pooled, rope, offset, k, v)
                 mask = None
             elif (
                 self.sparse_prefill_fused
@@ -349,12 +427,12 @@ class Attention(nn.Module):
                     kv_heads=self.n_kv_heads,
                 )
             ):
-                ids = self.indexer.token_ids(iq, pooled, self.rope, offset)
+                ids = self.indexer.token_ids(iq, pooled, rope, offset)
                 output = sparse_attention.indexed_attention(
                     q[0], k[0], v[0], ids, self.scale
                 )
             if L > 1 and output is None:
-                mask = self.indexer.mask(iq, pooled, self.rope, offset)
+                mask = self.indexer.mask(iq, pooled, rope, offset)
                 # Pair heads with the same KV to avoid dense SDPA scratch.
                 if (
                     self.shared
@@ -386,20 +464,41 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(hidden, dim, bias=False)
 
     def __call__(self, x):
-        return self.down_proj(nn.gelu(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(nn.gelu_approx(self.gate_proj(x)) * self.up_proj(x))
+
+
+class Hulk2MLP(nn.Module):
+    """Native gate_value_v2 projection, including its original row order."""
+
+    def __init__(self, args):
+        super().__init__()
+        self.linear_fc1 = nn.Linear(
+            args.hidden_size, 2 * args.intermediate_size, bias=False
+        )
+        self.linear_fc2 = nn.Linear(
+            args.intermediate_size, args.hidden_size, bias=False
+        )
+
+    def __call__(self, x):
+        gate, value = mx.split(self.linear_fc1(x), 2, axis=-1)
+        return self.linear_fc2(nn.gelu_approx(gate) * value)
 
 
 class TransformerBlock(nn.Module):
     def __init__(self, args: ModelArgs, layer_idx):
         super().__init__()
         self.self_attn = Attention(args, layer_idx)
-        self.mlp = MLP(args)
+        self.mlp = Hulk2MLP(args)
         self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(
             args.hidden_size, eps=args.rms_norm_eps
         )
 
-    def __call__(self, x, cache=None, shared_kv=None):
-        h, kv = self.self_attn(self.input_layernorm(x), cache, shared_kv)
-        h = x + h
-        return h + self.mlp(self.post_attention_layernorm(h)), kv
+    def normalize(self, x):
+        return self.input_layernorm(x.astype(self.input_layernorm.weight.dtype))
+
+    def __call__(self, x, cache=None, shared_kv=None, *, positions=None):
+        h, kv = self.self_attn(self.normalize(x), cache, shared_kv, positions=positions)
+        h = x.astype(mx.float32) + h
+        norm = self.post_attention_layernorm
+        return h + self.mlp(norm(h.astype(norm.weight.dtype))), kv

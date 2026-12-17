@@ -4,12 +4,14 @@ import unittest
 from unittest.mock import patch
 
 import mlx.core as mx
+import mlx.nn as nn
 
+from mlx_lm.generate import generate_step, setup_arg_parser
 from mlx_lm.kernels import sparse_attention
 from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 from mlx_lm.models.spark3 import Model, ModelArgs, layers
 from mlx_lm.models.spark3.layers import Attention
-from mlx_lm.models.spark3.score import prefill_scores
+from mlx_lm.models.spark3.score import decode_scores, prefill_scores
 from mlx_lm.models.spark3.topk import select_blocks
 
 
@@ -125,12 +127,65 @@ class TestSpark3Prefill(unittest.TestCase):
     def test_score_fallback(self):
         q = mx.zeros((1, 4, 16, 128))
         k = mx.zeros((1, 128, 4096))
+        one = q[:, :, :1]
+        self.assertIsNone(decode_scores(q, k))
+        self.assertIsNone(decode_scores(one[:, :2], k))
+        self.assertIsNone(decode_scores(one, k[..., :-1]))
+        self.assertIsNone(decode_scores(one, k.astype(mx.bfloat16)))
+        self.assertIsNone(decode_scores(one, k.astype(mx.float16)))
         self.assertIsNone(prefill_scores(q[:, :, :1], k))
         self.assertIsNone(prefill_scores(q[:, :2], k))
         self.assertIsNone(prefill_scores(q, k[:, :, :-1]))
         self.assertIsNone(prefill_scores(q, k.astype(mx.float16)))
         with mx.stream(mx.cpu):
             self.assertIsNone(prefill_scores(q, k))
+            self.assertIsNone(decode_scores(one, k))
+
+    @unittest.skipUnless(
+        sparse_attention.is_available(sparse_attention.TENSOR_OPS.name),
+        "Requires Metal TensorOps",
+    )
+    def test_decode_scores(self):
+        args = model_args()
+        args.indexer_n_heads = 4
+        args.indexer_head_dim = 128
+        args.indexer_budget = 2048
+        attn = Attention(args, 3)
+        attn.set_dtype(mx.bfloat16)
+        attn.eval()
+        indexer = attn.indexer
+        q = mx.random.normal((1, 1, 512), dtype=mx.bfloat16, key=mx.random.key(3))
+        for n in (4096, 65537):
+            raw = mx.random.normal(
+                (1, n + 1, 128), dtype=mx.bfloat16, key=mx.random.key(4)
+            )
+            keys = raw[:, 1:]
+            offset = 4 * n + 2
+            query, kt = indexer._prepare(q, keys, attn.rope, offset)
+            ref = indexer._scores(query, kt.astype(mx.float32))
+            for dtype in (mx.float32, mx.bfloat16):
+                scores = decode_scores(query, kt.astype(dtype))
+                self.assertTrue(mx.array_equal(scores, ref))
+            ids = mx.arange(offset + 1)[None, None, :, None]
+            with patch.object(layers, "decode_scores", return_value=None):
+                expected = indexer.gather(
+                    q, keys.astype(mx.float32), attn.rope, offset, ids, -ids
+                )
+            with patch.object(indexer, "_scores", side_effect=AssertionError):
+                actual = indexer.gather(q, keys, attn.rope, offset, ids, -ids)
+            for a, b in zip(actual, expected):
+                self.assertTrue(mx.array_equal(a, b))
+
+        # Decode reads the original RoPE values. Prefill still scores in FP32.
+        cache = ArraysCache(2)
+        raw = mx.random.normal((1, 32, 128), dtype=mx.bfloat16)
+        pooled = indexer.pool(raw, attn.rope, cache)
+        indexer.pool(raw[:, :4], attn.rope, cache)
+        self.assertIsNone(pooled)
+        self.assertEqual(cache[0].dtype, mx.bfloat16)
+        _, kt = indexer._prepare(mx.repeat(q, 2, axis=1), cache[0], attn.rope, 34)
+        self.assertTrue(mx.array_equal(kt, cache[0].astype(mx.float32).swapaxes(1, 2)))
+        self.assertEqual(kt.dtype, mx.float32)
 
     @unittest.skipUnless(
         sparse_attention.is_available(sparse_attention.TENSOR_OPS.name),
@@ -265,25 +320,125 @@ class TestSpark3Prefill(unittest.TestCase):
             model.model(ids[:, :13], cache=ref)
             with patch.object(source.indexer, "mask", side_effect=AssertionError):
                 self.assertIsNone(model.model(ids[:, :13], cache=cache))
-            self.assertEqual(cache.remaining, 8)
+            self.assertEqual(cache.remaining, 9)
             for a, b in zip(cache[3][0].state, ref[3][0].state):
                 self.assertTrue(mx.array_equal(a, b))
             for slot in (0, 1):
                 self.assertTrue(mx.array_equal(cache[3][1][slot], ref[3][1][slot]))
 
-            # The 8-row tail can span more than one call.
+            # The last prompt token completes the eight-row window.
             self.assertIsNone(model.model(ids[:, 13:18], cache=cache))
-            tail = model.model(ids[:, 18:21], cache=cache)
-            self.assertEqual(tail.shape, (1, 8, 32))
+            self.assertIsNone(model.model(ids[:, 18:21], cache=cache))
+            self.assertEqual(cache.remaining, 1)
+            a = model(ids[:, 21:], cache=cache)
             self.assertEqual(cache.remaining, 0)
             self.assertFalse(cache.pending)
+            self.assertEqual(a.shape, (1, 1, 64))
+            self.assertEqual(cache[4].offset, 22)
+            self.assertEqual(cache[4].keys.shape[2], 8)
             full = model.make_cache()
             full.prompt_length = 22
-            model.model(ids[:, :13], cache=full)
-            model.model(ids[:, 13:21], cache=full)
-            a = model(ids[:, 21:], cache=cache)
-            b = model(ids[:, 21:], cache=full)
+            b = model(ids, cache=full)
             self.assertTrue(mx.allclose(a, b, atol=1e-4))
+
+    def test_generation_prefill_modes(self):
+        model = Model(model_args())
+        model.eval()
+        with mx.stream(mx.cpu):
+            for length, chunk in [(1, 1), (8, 8), (9, 8), (22, 12), (25, 12), (30, 4)]:
+                ids = mx.arange(length)
+                for mode in (None, "tail", "layerwise"):
+                    with self.subTest(length=length, chunk=chunk, mode=mode):
+                        # Independent reference: reset only late SWA at P - W.
+                        ref = model.make_cache(compress=True)
+                        if mode != "layerwise" and length > 8 and chunk >= 8:
+                            cut = length - 8
+                            model(ids[None, :cut], cache=ref)
+                            for i in range(4, len(ref)):
+                                ref[i] = RotatingKVCache(8)
+                                ref[i].offset = cut
+                            logits = model(ids[None, cut:], cache=ref)
+                        else:
+                            logits = model(ids[None], cache=ref)
+
+                        options = {} if mode is None else {"ced_prefill_mode": mode}
+                        steps = generate_step(
+                            ids,
+                            model,
+                            stream=mx.default_stream(mx.cpu),
+                            prefill_step_size=chunk,
+                            max_tokens=2,
+                            **options,
+                        )
+                        for token, logprobs in steps:
+                            row = logits[0, -1]
+                            expected = row - mx.logsumexp(row)
+                            self.assertTrue(mx.allclose(logprobs, expected, atol=1e-4))
+                            logits = model(mx.array([[token]]), cache=ref)
+
+    def test_manual_prefill(self):
+        model = Model(model_args())
+        model.eval()
+        ids = mx.arange(22)
+        with mx.stream(mx.cpu):
+            for mode in ("tail", "layerwise"):
+                cache = model.prefill_cache(ids[:-1], chunk_size=12, mode=mode)
+                _, actual = next(
+                    generate_step(
+                        ids[-1:],
+                        model,
+                        prompt_cache=cache,
+                        stream=mx.default_stream(mx.cpu),
+                        ced_prefill_mode=mode,
+                    )
+                )
+                _, expected = next(
+                    generate_step(
+                        ids,
+                        model,
+                        prefill_step_size=12,
+                        stream=mx.default_stream(mx.cpu),
+                        ced_prefill_mode=mode,
+                    )
+                )
+                self.assertTrue(mx.allclose(actual, expected, atol=1e-4))
+
+    def test_ced_options(self):
+        parser = setup_arg_parser()
+        self.assertEqual(parser.parse_args([]).ced_prefill_mode, "tail")
+        args = parser.parse_args(["--ced-prefill-mode", "layerwise"])
+        self.assertEqual(args.ced_prefill_mode, "layerwise")
+        with self.assertRaisesRegex(ValueError, "ced_prefill_mode"):
+            Model(model_args()).prefill_cache([1, 2], mode="shared")
+        self.assertEqual(model_args(kv_consumer_layers=[7]).kv_consumer_layers, [7])
+        for consumers in ([], [4], [3, 7], [7, 7], [7.0]):
+            with self.assertRaisesRegex(ValueError, "kv_consumer_layers"):
+                model_args(kv_consumer_layers=consumers)
+
+    def test_shared_index_queries(self):
+        attn = Attention(model_args(), 7)
+        indexer = layers.Indexer(model_args(), consumer=True, fused_qk=True)
+        attn.indexer = indexer
+        with mx.stream(mx.cpu):
+            for quantized in (False, True):
+                if quantized:
+                    indexer.index_qk_proj = nn.QuantizedLinear.from_linear(
+                        indexer.index_qk_proj, group_size=32, bits=4
+                    )
+                for length in (1, 17):
+                    x = mx.random.normal((1, length, 32))
+                    proj = indexer.index_qk_proj
+                    expected = proj(x)[..., : -indexer.dim]
+                    with patch.object(
+                        type(proj), "__call__", side_effect=AssertionError
+                    ):
+                        actual = indexer.project_queries(x)
+                    self.assertTrue(mx.allclose(actual, expected, atol=1e-5))
+
+        x = mx.random.normal((1, 1, 32))
+        k = mx.random.normal((1, 1, 5, 64))
+        with patch.object(indexer, "project_queries", side_effect=AssertionError):
+            attn(x, shared_kv=(k, k, None, 4, None))
 
     def test_dispatch_and_fallback(self):
         # Use the shared layer to supply a long prefix without a large model.
