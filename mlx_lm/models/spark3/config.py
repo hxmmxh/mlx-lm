@@ -31,7 +31,6 @@ class ModelArgs(BaseModelArgs):
     indexer_head_dim: int | None = None
     indexer_budget: int | None = None
     indexer_compress_ratio: int | None = None
-    sparse_prefill_fused: bool = False
     kv_consumer_layers: list[int] | None = None
     vision_config: dict | VisionArgs | None = None
     image_token_id: int | None = None

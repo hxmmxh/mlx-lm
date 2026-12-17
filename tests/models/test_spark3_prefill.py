@@ -440,6 +440,22 @@ class TestSpark3Prefill(unittest.TestCase):
         with patch.object(indexer, "project_queries", side_effect=AssertionError):
             attn(x, shared_kv=(k, k, None, 4, None))
 
+    def test_sparse_prefill_thresholds(self):
+        attn = Attention(model_args(), 7)
+        attn.eval()
+        with (
+            patch.object(sparse_attention, "supports", return_value=True),
+            patch.object(sparse_attention, "indexed_attention") as op,
+        ):
+            for rows, length in ((511, 4097), (512, 4096)):
+                with self.subTest(rows=rows, length=length):
+                    x = mx.random.normal((1, rows, 32))
+                    k = mx.random.normal((1, 1, length, 64))
+                    pooled = mx.random.normal((1, length // 4, 16))
+                    state = (k, k, pooled, length - rows, "causal")
+                    attn(x, shared_kv=state)
+                    op.assert_not_called()
+
     def test_dispatch_and_fallback(self):
         # Use the shared layer to supply a long prefix without a large model.
         attn = Attention(model_args(), 7)
@@ -450,20 +466,22 @@ class TestSpark3Prefill(unittest.TestCase):
         pooled = mx.random.normal((1, 1024, 16))
         state = (k, v, pooled, 3585, "causal")
         with (
-            patch.object(sparse_attention, "supports", return_value=True),
+            patch.object(sparse_attention, "supports", return_value=False) as supports,
             patch.object(
                 sparse_attention, "indexed_attention", return_value=None
             ) as op,
         ):
             expected, _ = attn(x, shared_kv=state)
             op.assert_not_called()
-            attn.sparse_prefill_fused = True
+            supports.return_value = True
             actual, _ = attn(x, shared_kv=state)
             op.assert_called_once()
             q, keys, values, ids, scale = op.call_args.args
             self.assertEqual(q.shape, (2, 512, 64))
             self.assertEqual(keys.shape, (1, 4097, 64))
             self.assertEqual(ids.shape, (512, 12))
+            self.assertTrue(mx.array_equal(keys, k[0]))
+            self.assertTrue(mx.array_equal(values, v[0]))
             self.assertTrue(mx.array_equal(expected, actual))
             attn.train()
             attn(x, shared_kv=state)
@@ -472,7 +490,7 @@ class TestSpark3Prefill(unittest.TestCase):
     def test_fused_shared_prefill(self):
         if not sparse_attention.supports(2, 64, mx.float16, kv_heads=1):
             self.skipTest("Requires a supported Metal GPU")
-        attn = Attention(model_args(sparse_prefill_fused=True), 7)
+        attn = Attention(model_args(), 7)
         attn.set_dtype(mx.float16)
         attn.eval()
         x = mx.random.normal((1, 512, 32), dtype=mx.float16)
@@ -482,6 +500,6 @@ class TestSpark3Prefill(unittest.TestCase):
         state = (k, v, pooled, 3585, "causal")
         with patch.object(attn.indexer, "mask", side_effect=AssertionError):
             fused, _ = attn(x, shared_kv=state)
-        attn.sparse_prefill_fused = False
-        dense, _ = attn(x, shared_kv=state)
+        with patch.object(sparse_attention, "supports", return_value=False):
+            dense, _ = attn(x, shared_kv=state)
         self.assertTrue(mx.allclose(fused, dense, atol=0.005, rtol=0.005))

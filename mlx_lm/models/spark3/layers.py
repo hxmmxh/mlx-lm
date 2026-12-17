@@ -297,7 +297,6 @@ class Attention(nn.Module):
         self.n_kv_heads = args.num_key_value_heads
         self.head_dim = args.head_dim
         self.scale = self.head_dim**-0.5
-        self.sparse_prefill_fused = args.sparse_prefill_fused
         kind = args.layer_types[layer_idx]
         sliding = kind == "sliding_attention"
         self.window = args.sliding_window if sliding else None
@@ -412,8 +411,7 @@ class Attention(nn.Module):
                 k, v = self.indexer.gather(iq, pooled, rope, offset, k, v)
                 mask = None
             elif (
-                self.sparse_prefill_fused
-                and not self.training
+                not self.training
                 and B == 1
                 and L >= 512
                 and not hasattr(cache, "bits")
@@ -429,7 +427,11 @@ class Attention(nn.Module):
             ):
                 ids = self.indexer.token_ids(iq, pooled, rope, offset)
                 output = sparse_attention.indexed_attention(
-                    q[0], k[0], v[0], ids, self.scale
+                    q.reshape(q.shape[1:]),
+                    k.reshape(k.shape[1:]),
+                    v.reshape(v.shape[1:]),
+                    ids,
+                    self.scale,
                 )
             if L > 1 and output is None:
                 mask = self.indexer.mask(iq, pooled, rope, offset)

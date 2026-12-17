@@ -73,6 +73,12 @@ its own KV cache.
 In Python, override the mode when loading the model with
 `mlx_lm.load(path, model_config={"ced_prefill_mode": "layerwise"})`.
 
+Spark X3 automatically uses fused sparse attention for eligible single-prompt
+prefill chunks on supported GPUs. This requires at least 512 query rows and
+more than 4,096 unquantized KV tokens. Other sparse prefill chunks use masked
+attention. Differences in floating-point operation order can change generated
+tokens.
+
 #### Native Hulk2 4B QSA checkpoints
 
 Load the original checkpoint directly. The loader uses each layer's weight
