@@ -1194,8 +1194,7 @@ def save(
 
     dst_path = Path(dst_path)
     # Models with a vision tower need vision_config to load it again.
-    backbone = getattr(model, "model", {})
-    keep_vision_config = "vision_tower" in backbone or "visual" in backbone
+    keep_vision_config = "vision_tower" in getattr(model, "model", {})
     save_model(dst_path, model, donate_model=donate_model)
     save_config(
         config,

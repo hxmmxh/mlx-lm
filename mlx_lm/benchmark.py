@@ -6,7 +6,7 @@ import time
 import mlx.core as mx
 
 from mlx_lm import batch_generate, load, stream_generate
-from mlx_lm.generate import DEFAULT_MODEL, add_ced_prefill_arg
+from mlx_lm.generate import DEFAULT_MODEL
 from mlx_lm.utils import sharded_load
 
 
@@ -78,15 +78,12 @@ def setup_arg_parser():
         action="store_true",
         help="Enable trusting remote code for tokenizer/model loading.",
     )
-    add_ced_prefill_arg(parser)
     return parser
 
 
 def main():
     parser = setup_arg_parser()
     args = parser.parse_args()
-    if args.batch_size != 1 and args.ced_prefill_mode == "layerwise":
-        parser.error("--ced-prefill-mode layerwise requires --batch-size 1")
     mx.random.seed(0)
 
     group = mx.distributed.init()
@@ -134,7 +131,6 @@ def main():
             prompt,
             max_tokens=generation_tokens,
             prefill_step_size=args.prefill_step_size,
-            ced_prefill_mode=args.ced_prefill_mode,
         ):
             pass
         return _response

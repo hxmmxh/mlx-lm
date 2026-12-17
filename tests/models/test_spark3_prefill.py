@@ -6,7 +6,7 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.generate import generate_step, setup_arg_parser
+from mlx_lm.generate import generate_step
 from mlx_lm.kernels import sparse_attention
 from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 from mlx_lm.models.spark3 import Model, ModelArgs, layers
@@ -314,7 +314,7 @@ class TestSpark3Prefill(unittest.TestCase):
         source = model.layers[3].self_attn
         ids = mx.arange(22)[None]
         cache = model.make_cache()
-        cache.prompt_length = 22
+        model.prepare_prefill(cache, 22, 13)
         ref = model.make_cache(compress=True)
         with mx.stream(mx.cpu):
             model.model(ids[:, :13], cache=ref)
@@ -337,17 +337,19 @@ class TestSpark3Prefill(unittest.TestCase):
             self.assertEqual(cache[4].offset, 22)
             self.assertEqual(cache[4].keys.shape[2], 8)
             full = model.make_cache()
-            full.prompt_length = 22
+            model.prepare_prefill(full, 22, 22)
             b = model(ids, cache=full)
             self.assertTrue(mx.allclose(a, b, atol=1e-4))
 
     def test_generation_prefill_modes(self):
-        model = Model(model_args())
-        model.eval()
+        cases = [(1, 1), (8, 8), (9, 8), (22, 12), (25, 12), (30, 4)]
         with mx.stream(mx.cpu):
-            for length, chunk in [(1, 1), (8, 8), (9, 8), (22, 12), (25, 12), (30, 4)]:
-                ids = mx.arange(length)
-                for mode in (None, "tail", "layerwise"):
+            for mode in (None, "tail", "layerwise"):
+                options = {} if mode is None else {"ced_prefill_mode": mode}
+                model = Model(model_args(**options))
+                model.eval()
+                for length, chunk in cases:
+                    ids = mx.arange(length)
                     with self.subTest(length=length, chunk=chunk, mode=mode):
                         # Independent reference: reset only late SWA at P - W.
                         ref = model.make_cache(compress=True)
@@ -361,14 +363,12 @@ class TestSpark3Prefill(unittest.TestCase):
                         else:
                             logits = model(ids[None], cache=ref)
 
-                        options = {} if mode is None else {"ced_prefill_mode": mode}
                         steps = generate_step(
                             ids,
                             model,
                             stream=mx.default_stream(mx.cpu),
                             prefill_step_size=chunk,
                             max_tokens=2,
-                            **options,
                         )
                         for token, logprobs in steps:
                             row = logits[0, -1]
@@ -377,19 +377,19 @@ class TestSpark3Prefill(unittest.TestCase):
                             logits = model(mx.array([[token]]), cache=ref)
 
     def test_manual_prefill(self):
-        model = Model(model_args())
-        model.eval()
         ids = mx.arange(22)
         with mx.stream(mx.cpu):
             for mode in ("tail", "layerwise"):
-                cache = model.prefill_cache(ids[:-1], chunk_size=12, mode=mode)
+                model = Model(model_args(ced_prefill_mode=mode))
+                model.eval()
+                cache = model.prefill_cache(ids[:-1], chunk_size=12)
+                self.assertEqual(cache.remaining, 1 if mode == "tail" else 0)
                 _, actual = next(
                     generate_step(
                         ids[-1:],
                         model,
                         prompt_cache=cache,
                         stream=mx.default_stream(mx.cpu),
-                        ced_prefill_mode=mode,
                     )
                 )
                 _, expected = next(
@@ -398,18 +398,18 @@ class TestSpark3Prefill(unittest.TestCase):
                         model,
                         prefill_step_size=12,
                         stream=mx.default_stream(mx.cpu),
-                        ced_prefill_mode=mode,
                     )
                 )
                 self.assertTrue(mx.allclose(actual, expected, atol=1e-4))
 
     def test_ced_options(self):
-        parser = setup_arg_parser()
-        self.assertEqual(parser.parse_args([]).ced_prefill_mode, "tail")
-        args = parser.parse_args(["--ced-prefill-mode", "layerwise"])
-        self.assertEqual(args.ced_prefill_mode, "layerwise")
+        self.assertEqual(model_args().ced_prefill_mode, "tail")
         with self.assertRaisesRegex(ValueError, "ced_prefill_mode"):
-            Model(model_args()).prefill_cache([1, 2], mode="shared")
+            model_args(ced_prefill_mode="shared")
+        params = vars(model_args(ced_prefill_mode="layerwise")).copy()
+        params.update(kv_source_layer_ids=None, kv_consumer_layers=None)
+        with self.assertRaisesRegex(ValueError, "CED model"):
+            ModelArgs.from_dict(params)
         self.assertEqual(model_args(kv_consumer_layers=[7]).kv_consumer_layers, [7])
         for consumers in ([], [4], [3, 7], [7, 7], [7.0]):
             with self.assertRaisesRegex(ValueError, "kv_consumer_layers"):

@@ -65,15 +65,6 @@ def str2bool(string):
     return string.lower() not in ["false", "f"]
 
 
-def add_ced_prefill_arg(parser):
-    parser.add_argument(
-        "--ced-prefill-mode",
-        choices=("tail", "layerwise"),
-        default="tail",
-        help="Spark3 CED prefill: replay the last window (default) or run all layers.",
-    )
-
-
 def setup_arg_parser():
     """Set up and return the argument parser."""
     parser = argparse.ArgumentParser(description="LLM inference script")
@@ -197,7 +188,6 @@ def setup_arg_parser():
         help="Set the maximum key-value cache size",
         default=None,
     )
-    add_ced_prefill_arg(parser)
     parser.add_argument(
         "--prefill-step-size",
         type=int,
@@ -342,7 +332,6 @@ def generate_step(
     max_kv_size: Optional[int] = None,
     prompt_cache: Optional[Any] = None,
     prefill_step_size: int = 2048,
-    ced_prefill_mode: Literal["tail", "layerwise"] = "tail",
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
     quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
@@ -367,8 +356,6 @@ def generate_step(
         prompt_cache (List[Any], optional): A pre-computed prompt cache. Note, if
           provided, the cache will be updated in place.
         prefill_step_size (int): Step size for processing the prompt.
-        ced_prefill_mode (str): Spark3 CED window replay ("tail") or full
-          forward for pretrained models ("layerwise").
         kv_bits (int, optional): Number of bits to use for KV cache quantization.
           None implies no cache quantization. Default: ``None``.
         kv_group_size (int): Group size for KV cache quantization. Default: ``64``.
@@ -404,10 +391,6 @@ def generate_step(
             model,
             max_kv_size=max_kv_size,
         )
-
-    original_cache = prompt_cache
-    if hasattr(model, "restore_prompt_cache"):
-        prompt_cache = model.restore_prompt_cache(prompt_cache)
 
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
 
@@ -460,14 +443,8 @@ def generate_step(
         total_prompt_tokens = (
             len(input_embeddings) if input_embeddings is not None else len(prompt)
         )
-        if hasattr(prompt_cache, "prepare_prefill"):
-            prompt_cache.prepare_prefill(
-                total_prompt_tokens, prefill_step_size, ced_prefill_mode
-            )
-        elif ced_prefill_mode != "tail":
-            raise ValueError("ced_prefill_mode requires a Spark3 CED prompt cache")
-        elif hasattr(prompt_cache, "prompt_length"):
-            prompt_cache.prompt_length = total_prompt_tokens
+        if hasattr(model, "prepare_prefill"):
+            model.prepare_prefill(prompt_cache, total_prompt_tokens, prefill_step_size)
         prompt_processed_tokens = 0
         prompt_progress_callback(prompt_processed_tokens, total_prompt_tokens)
         while total_prompt_tokens - prompt_processed_tokens > 1:
@@ -499,9 +476,6 @@ def generate_step(
             mx.clear_cache()
 
         y, logprobs = _step(input_tokens=prompt, input_embeddings=input_embeddings)
-        if original_cache is not prompt_cache:
-            # Prefill can replace individual layers in a restored legacy list.
-            original_cache[:] = prompt_cache
         mx.async_eval(y, logprobs)
 
         n = 0
@@ -761,8 +735,6 @@ def stream_generate(
             (token, logprobs, False) for token, logprobs in token_generator
         )
     else:
-        if kwargs.pop("ced_prefill_mode", "tail") != "tail":
-            raise ValueError("Speculative decoding does not support CED prefill modes")
         kwargs.pop("max_kv_size", None)
         kwargs.pop("prompt_progress_callback", None)
         if kwargs.pop("input_embeddings", None) is not None:
@@ -2231,14 +2203,9 @@ def main():
         if getattr(processor, "accepts_image_paths", False):
             images = args.image
         else:
-            from PIL import Image, ImageOps
+            from PIL import Image
 
-            images = []
-            for path in args.image:
-                with Image.open(path) as image:
-                    images.append(
-                        np.asarray(ImageOps.exif_transpose(image).convert("RGB"))
-                    )
+            images = [np.asarray(Image.open(f).convert("RGB")) for f in args.image]
         prompt, media_inputs = processor(prompt, images=images)
     else:
         media_inputs = {}
@@ -2283,7 +2250,6 @@ def main():
         sampler=sampler,
         max_kv_size=args.max_kv_size,
         prefill_step_size=args.prefill_step_size,
-        ced_prefill_mode=args.ced_prefill_mode,
         prompt_cache=prompt_cache if using_cache else None,
         kv_bits=args.kv_bits,
         kv_group_size=args.kv_group_size,

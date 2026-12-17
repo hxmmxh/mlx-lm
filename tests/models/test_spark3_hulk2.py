@@ -12,8 +12,9 @@ from mlx.utils import tree_flatten
 
 from mlx_lm.convert import convert
 from mlx_lm.generate import generate_step, main
-from mlx_lm.models.cache import load_prompt_cache, save_prompt_cache
+from mlx_lm.models.cache import ArraysCache, load_prompt_cache, save_prompt_cache
 from mlx_lm.models.spark3 import Model, ModelArgs
+from mlx_lm.models.spark3.convert_cache import convert_prompt_cache
 from mlx_lm.models.spark3.model import Spark3Cache
 from mlx_lm.models.spark3.mrope import build_mrope_positions
 from mlx_lm.processors import load_processor
@@ -89,11 +90,18 @@ class TestHulk2(unittest.TestCase):
             with patch("mlx_lm.convert.load", return_value=(model, Mock(), params)):
                 convert(root, out, quantize=True, q_group_size=32, q_bits=4)
             loaded, saved = load_model(out)
+            self.assertEqual(loaded.args.ced_prefill_mode, "tail")
+            override, _ = load_model(
+                out, model_config={"ced_prefill_mode": "layerwise"}
+            )
+            self.assertEqual(override.args.ced_prefill_mode, "layerwise")
         self.assertIn("vision_config", saved)
         self.assertIsNotNone(load_processor(saved))
         self.assertIsInstance(loaded.layers[0].mlp.linear_fc1, nn.QuantizedLinear)
         self.assertEqual(loaded.layers[0].mlp.linear_fc1.bits, 4)
-        visual = loaded.model.visual
+        visual = loaded.model.vision_tower
+        self.assertIs(loaded.model.visual, visual)
+        self.assertNotIn("visual", loaded.model)
         attn = loaded.layers[1].self_attn
         idx = attn.indexer
         for proj in (
@@ -118,14 +126,13 @@ class TestHulk2(unittest.TestCase):
         self.assertEqual(metadata, {"model": "spark3"})
         return restored
 
-    def _continue(self, cache, mode, tokens):
+    def _continue(self, cache, tokens):
         steps = generate_step(
             mx.array(tokens),
             self.model,
             stream=mx.default_stream(mx.cpu),
             prompt_cache=cache,
             max_tokens=2,
-            ced_prefill_mode=mode,
             prefill_step_size=6,
         )
         return mx.stack([lp for _, lp in steps])
@@ -133,34 +140,36 @@ class TestHulk2(unittest.TestCase):
     def test_text_cache_roundtrip(self):
         with mx.stream(mx.cpu):
             for mode in ("tail", "layerwise"):
+                self.model.args.ced_prefill_mode = mode
                 cache = self.model.make_cache(compress=True)
                 self.model(mx.arange(13)[None], cache=cache)
                 saved = self._roundtrip(cache)
-                legacy = self._roundtrip(list(cache))
-                self.assertIsInstance(saved, Spark3Cache)
-                self.assertIs(type(legacy), list)
+                self.assertIs(type(saved), list)
+                self.assertNotIsInstance(saved[-1], ArraysCache)
                 tokens = list(range(13, 30))
-                expected = self._continue(cache, mode, tokens)
-                for restored in (saved, legacy):
-                    actual = self._continue(restored, mode, tokens)
-                    self.assertTrue(mx.array_equal(actual, expected))
-                    self.assertEqual(restored[2].offset, cache[2].offset)
+                expected = self._continue(cache, tokens)
+                actual = self._continue(saved, tokens)
+                self.assertTrue(mx.array_equal(actual, expected))
+                self.assertEqual(saved[2].offset, cache[2].offset)
 
     def test_pending_tail_roundtrip(self):
         with mx.stream(mx.cpu):
             cache = self.model.prefill_cache(list(range(17)), chunk_size=5)
             saved = self._roundtrip(cache)
-            self.assertEqual(saved.remaining, 1)
-            self.assertEqual(saved.prompt_length, 18)
-            self.assertEqual(len(saved.pending), 2)
-            actual = self._continue(saved, "tail", [17])
-            expected = self._continue(cache, "tail", [17])
+            restored = Spark3Cache(self.model.args, saved)
+            self.assertEqual(restored.remaining, 1)
+            self.assertEqual(restored.prompt_length, 18)
+            self.assertEqual(len(restored.pending), 2)
+            actual = self._continue(saved, [17])
+            self.assertNotIsInstance(saved[-1], ArraysCache)
+            expected = self._continue(cache, [17])
             self.assertTrue(mx.array_equal(actual, expected))
 
     def test_image_cache_roundtrip(self):
         with mx.stream(mx.cpu):
             ids = mx.array([0, 1] + [63] * 6 + [2, 3, 4])
             for mode in ("tail", "layerwise"):
+                self.model.args.ced_prefill_mode = mode
                 inputs = self.model.prepare_image_prompt(
                     ids,
                     pixel_values=mx.random.normal((24, 768)),
@@ -173,18 +182,73 @@ class TestHulk2(unittest.TestCase):
                         self.model,
                         stream=mx.default_stream(mx.cpu),
                         max_tokens=0,
-                        ced_prefill_mode=mode,
                         prefill_step_size=5,
                         **inputs,
                     )
                 )
                 saved = self._roundtrip(cache)
-                self.assertTrue(
-                    mx.array_equal(saved.image_positions, cache.image_positions)
-                )
-                actual = self._continue(saved, mode, [6, 7])
-                expected = self._continue(cache, mode, [6, 7])
+                self.assertTrue(mx.array_equal(saved[-1][1], cache.image_positions))
+                actual = self._continue(saved, [6, 7])
+                expected = self._continue(cache, [6, 7])
                 self.assertTrue(mx.array_equal(actual, expected))
+
+    def test_resume_image_window(self):
+        with mx.stream(mx.cpu):
+            ids = mx.array([0, 1] + [63] * 6 + [2, 3, 4])
+            inputs = self.model.prepare_image_prompt(
+                ids,
+                pixel_values=mx.random.normal((24, 768)),
+                image_grid_thw=[[1, 4, 6]],
+            )
+            cache = inputs["prompt_cache"]
+            self.model.prepare_prefill(cache, len(ids), 10)
+            self.model(
+                ids[None, :-1],
+                cache=cache,
+                input_embeddings=inputs["input_embeddings"][None, :-1],
+            )
+            saved = self._roundtrip(cache)
+            expected = self.model(ids[None, -1:], cache=cache)
+            actual = self.model(ids[None, -1:], cache=saved)
+            self.assertTrue(mx.array_equal(actual, expected))
+            resumed = self._roundtrip(saved)
+            self.assertTrue(mx.array_equal(resumed[-1][1], cache.image_positions))
+            self.assertTrue(
+                mx.array_equal(self._continue(resumed, [6]), self._continue(cache, [6]))
+            )
+
+    def test_legacy_cache_conversion(self):
+        # One standard layer followed by the former Spark3 container state.
+        positions = mx.arange(12).reshape(3, 1, 4)
+        pending = mx.ones((1, 3, 32))
+        states = [
+            ([mx.ones(1)], None, None),
+            (4, True, 8, 1, [pending], positions),
+        ]
+        arrays, tags = {}, [""]
+        for key, value in tree_flatten(states):
+            if value is None:
+                tags.append((key, "none"))
+                value = mx.array([])
+            elif not isinstance(value, mx.array):
+                tags.append((key, "scalar"))
+                value = mx.array(value)
+            arrays[key] = value
+        fields = [{"model": "spark3"}, ["ArraysCache"], tags, "Spark3Cache"]
+        with tempfile.TemporaryDirectory() as root:
+            old = str(Path(root) / "old.safetensors")
+            new = str(Path(root) / "new.safetensors")
+            mx.save_safetensors(old, arrays, dict(tree_flatten(fields)))
+            convert_prompt_cache(old, new)
+            layers, info = load_prompt_cache(new, return_metadata=True)
+            with self.assertRaises(FileExistsError):
+                convert_prompt_cache(old, new)
+        self.assertEqual(info, {"model": "spark3"})
+        self.assertTrue(mx.array_equal(layers[0][0], mx.ones(1)))
+        restored = Spark3Cache(self.model.args, layers)
+        self.assertEqual(restored.remaining, 1)
+        self.assertTrue(mx.array_equal(restored.pending[0], pending))
+        self.assertTrue(mx.array_equal(restored.image_positions, positions))
 
     def test_cli_image_orientation(self):
         self._check_cli_image(
@@ -314,7 +378,7 @@ class TestHulk2(unittest.TestCase):
             processor.process_images([gray], input_data_format="invalid")
 
     def test_position_cache_reuse(self):
-        tower = self.model.model.visual
+        tower = self.model.model.vision_tower
         grids = [[1, 2, 4], [1, 4, 2], [1, 2, 4]]
         pixels = mx.random.normal((24, 768))
         tower.train()
@@ -335,7 +399,7 @@ class TestHulk2(unittest.TestCase):
             self.assertFalse(tower._position_cache.tables)
 
     def test_position_cache_invalidation(self):
-        tower = self.model.model.visual
+        tower = self.model.model.vision_tower
         grids = [[1, 4, 4]]
         original = tower._positions(grids, mx.float32)
         tower.update({"pos_embed": {"weight": tower.pos_embed.weight + 1}})
@@ -353,7 +417,7 @@ class TestHulk2(unittest.TestCase):
         self.assertEqual(tower._position_cache.nbytes, 0)
 
     def test_position_cache_limits(self):
-        tower = self.model.model.visual
+        tower = self.model.model.vision_tower
         cache = tower._position_cache
 
         def fill(h, w):
@@ -379,8 +443,11 @@ class TestHulk2(unittest.TestCase):
             "language_model.embedding.word_embeddings.weight": "model.embedding.weight",
             "language_model.decoder.layers.1.self_attention.qsa_indexer.k_norm": "model.layers.1.self_attn.indexer.k_norm",
             "language_model.decoder.layers.1.mlp.linear_fc1.weight": "model.layers.1.mlp.linear_fc1.weight",
-            "visual.blocks.0.qkv.weight": "model.visual.blocks.0.attn.qkv.weight",
-            "projector.mlp.2.bias": "model.visual.merger.linear_fc2.bias",
+            "visual.blocks.0.qkv.weight": "model.vision_tower.blocks.0.attn.qkv.weight",
+            "visual.pos_embed": "model.vision_tower.pos_embed.weight",
+            "visual.patch_embed.bias": "model.vision_tower.patch_embed.proj.bias",
+            "model.visual.blocks.0.attn.proj.bias": "model.vision_tower.blocks.0.attn.proj.bias",
+            "projector.mlp.2.bias": "model.vision_tower.merger.linear_fc2.bias",
         }
         raw = {key: mx.ones(1) for key in native}
         result = self.model.sanitize(raw)
@@ -474,7 +541,7 @@ class TestHulk2(unittest.TestCase):
         vision.pop("out_hidden_size")
         vision.update(frame_fusion=False, hidden_act="gelu_pytorch_tanh")
         model = Model(ModelArgs.from_dict(params))
-        tower = model.model.visual
+        tower = model.model.vision_tower
         self.assertEqual(tower.patch_embed.proj.weight.shape, (16, 1536))
         mlp = tower.blocks[0].mlp
         x = mx.random.normal((4, 16))
@@ -489,7 +556,7 @@ class TestHulk2(unittest.TestCase):
         params.pop("vision_config")
         self.assertIsNone(load_processor(params))
         text_model = Model(ModelArgs.from_dict(params))
-        self.assertFalse(hasattr(text_model.model, "visual"))
+        self.assertFalse(hasattr(text_model.model, "vision_tower"))
         self.assertEqual(
             text_model.sanitize({"visual.patch_embed.weight": mx.zeros((16, 768))}),
             {},
@@ -513,6 +580,7 @@ class TestHulk2(unittest.TestCase):
             self.model.prepare_image_prompt(ids[:10], **media)
         with mx.stream(mx.cpu):
             for mode in ("layerwise", "tail"):
+                self.model.args.ced_prefill_mode = mode
                 outputs = []
                 for size in (5, 64):
                     inputs = self.model.prepare_image_prompt(ids, **media)
@@ -524,7 +592,6 @@ class TestHulk2(unittest.TestCase):
                             self.model,
                             stream=mx.default_stream(mx.cpu),
                             max_tokens=3,
-                            ced_prefill_mode=mode,
                             prefill_step_size=size,
                             **inputs,
                         )

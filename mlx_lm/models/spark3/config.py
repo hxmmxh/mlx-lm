@@ -35,6 +35,7 @@ class ModelArgs(BaseModelArgs):
     kv_consumer_layers: list[int] | None = None
     vision_config: dict | VisionArgs | None = None
     image_token_id: int | None = None
+    ced_prefill_mode: str = "tail"
 
     @classmethod
     def from_dict(cls, params):
@@ -103,6 +104,10 @@ class ModelArgs(BaseModelArgs):
                 "kv_consumer_layers must list all full attention layers after the KV source"
             )
         self.kv_consumer_layers = consumers
+        if self.ced_prefill_mode not in ("tail", "layerwise"):
+            raise ValueError("ced_prefill_mode must be 'tail' or 'layerwise'")
+        if self.ced_prefill_mode == "layerwise" and not consumers:
+            raise ValueError("Layerwise prefill requires a Spark3 CED model")
         if self.vision_config is not None:
             if isinstance(self.vision_config, dict):
                 config = dict(self.vision_config)

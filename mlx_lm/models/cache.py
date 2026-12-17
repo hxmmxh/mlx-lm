@@ -71,15 +71,10 @@ def save_prompt_cache(
         else:
             raise ValueError(f"Model state is not serializable: {data}")
 
-    states = [c.state for c in cache]
+    cache_data = tree_flatten([c.state for c in cache])
+    cache_data = dict(map(map_data, cache_data))
     cache_classes = [type(c).__name__ for c in cache]
     cache_metadata = [metadata or {}, cache_classes, scalars]
-    # Keep ordinary list caches in the original three-field format.
-    prompt_state = getattr(cache, "prompt_state", None)
-    if prompt_state is not None:
-        states.append(prompt_state)
-        cache_metadata.append(type(cache).__name__)
-    cache_data = dict(map(map_data, tree_flatten(states)))
     cache_metadata = dict(tree_flatten(cache_metadata))
     mx.save_safetensors(file_name, cache_data, cache_metadata)
 
@@ -99,7 +94,7 @@ def load_prompt_cache(file_name, return_metadata=False):
     """
     arrays, cache_metadata = mx.load(file_name, return_metadata=True)
     cache_metadata = tree_unflatten(list(cache_metadata.items()))
-    metadata, classes, scalars, *container = cache_metadata
+    metadata, classes, scalars = cache_metadata
     for pos, type in scalars[1:]:
         array = arrays[pos]
         if type == "scalar":
@@ -111,15 +106,7 @@ def load_prompt_cache(file_name, return_metadata=False):
         else:
             raise ValueError(f"[load_prompt_cache] Unknown type {type}")
     arrays = tree_unflatten(list(arrays.items()))
-    if container:
-        if container != ["Spark3Cache"] or len(arrays) != len(classes) + 1:
-            raise ValueError(f"Unsupported prompt cache container: {container}")
-        prompt_state = arrays.pop()
     cache = [globals()[c].from_state(state) for c, state in zip(classes, arrays)]
-    if container:
-        from .spark3.model import Spark3Cache
-
-        cache = Spark3Cache.from_prompt_state(cache, prompt_state)
     if return_metadata:
         return cache, metadata
     return cache

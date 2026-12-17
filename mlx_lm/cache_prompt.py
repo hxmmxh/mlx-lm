@@ -7,7 +7,7 @@ import time
 
 import mlx.core as mx
 
-from .generate import add_ced_prefill_arg, generate_step
+from .generate import generate_step
 from .models.cache import make_prompt_cache, save_prompt_cache
 from .utils import load
 
@@ -77,7 +77,6 @@ def setup_arg_parser():
         type=int,
         default=DEFAULT_QUANTIZED_KV_START,
     )
-    add_ced_prefill_arg(parser)
     return parser
 
 
@@ -130,7 +129,6 @@ def main():
         model,
         max_tokens=0,
         prompt_cache=cache,
-        ced_prefill_mode=args.ced_prefill_mode,
         kv_bits=args.kv_bits,
         kv_group_size=args.kv_group_size,
         quantized_kv_start=args.quantized_kv_start,

@@ -14,55 +14,32 @@ __all__ = ["Model", "Spark3Cache", "Spark3Model"]
 class Spark3Cache(list):
     """Track the final CED window across generate_step's prefill chunks."""
 
-    def __init__(self, args):
-        super().__init__()
+    def __init__(self, args, layers=()):
+        super().__init__(layers)
         self.window = args.sliding_window if args.kv_consumer_layers else 0
         self.indexed = bool(args.indexer_n_heads)
-        self._prompt_length = None
+        self.prompt_length = 0
         self.remaining = 0
         self.pending = []
         self.image_positions = None
+        if self and isinstance(self[-1], ArraysCache):
+            counts, self.image_positions, *self.pending = self[-1]
+            if counts is not None:
+                self.prompt_length, self.remaining = counts.tolist()
 
-    @property
-    def prompt_state(self):
-        # These values belong to the whole request, not an individual KV layer.
-        return (
-            self.window,
-            self.indexed,
-            self._prompt_length,
-            self.remaining,
-            self.pending or None,
-            self.image_positions,
-        )
-
-    @classmethod
-    def from_prompt_state(cls, layers, state):
-        cache = cls.__new__(cls)
-        cache.extend(layers)
-        (
-            cache.window,
-            cache.indexed,
-            cache._prompt_length,
-            cache.remaining,
-            pending,
-            cache.image_positions,
-        ) = state
-        cache.pending = pending or []
-        return cache
-
-    @property
-    def prompt_length(self):
-        return self._prompt_length
-
-    @prompt_length.setter
-    def prompt_length(self, length):
-        self.prepare_prefill(length, self.window, "tail")
+    def save_state(self):
+        # Only image prompts and unfinished windows need an extra cache entry.
+        if self and isinstance(self[-1], ArraysCache):
+            self.pop()
+        if self.remaining or self.image_positions is not None:
+            state = ArraysCache(2 + len(self.pending))
+            if self.remaining:
+                state[0] = mx.array([self.prompt_length, self.remaining])
+            state[1] = self.image_positions
+            state[2:] = self.pending
+            self.append(state)
 
     def prepare_prefill(self, length, chunk_size, mode):
-        if mode not in ("tail", "layerwise"):
-            raise ValueError("ced_prefill_mode must be 'tail' or 'layerwise'")
-        if mode == "layerwise" and not self.window:
-            raise ValueError("Layerwise prefill requires a Spark3 CED model")
         # prefill_cache can leave just the final prompt token for generate_step.
         if self.remaining:
             if self.remaining == 1 and length == 1:
@@ -70,7 +47,7 @@ class Spark3Cache(list):
             raise ValueError(
                 "Finish the pending CED window before starting a new prompt"
             )
-        self._prompt_length = length
+        self.prompt_length = length
         # Include the last token, which generate_step sends in a separate call.
         # Short chunks and layerwise mode keep the full sliding history.
         replay = (
@@ -82,22 +59,24 @@ class Spark3Cache(list):
             for i, c in enumerate(self):
                 if isinstance(c, KVCache):
                     self[i] = CacheList(c, ArraysCache(2))
+        self.save_state()
 
     def collect_tail(self, h):
         self.remaining -= h.shape[1]
         keep = self.window - self.remaining
-        if keep <= 0:
+        if self.remaining:
+            if keep > 0:
+                # Materialize only the overlap so earlier chunks can be released.
+                tail = mx.contiguous(h[:, -keep:])
+                mx.eval(tail)
+                self.pending.append(tail)
+            self.save_state()
             return None
         h = h[:, -keep:]
-        if self.remaining:
-            # Materialize only the overlap so earlier chunks can be released.
-            h = mx.contiguous(h)
-            mx.eval(h)
-            self.pending.append(h)
-            return None
         if self.pending:
             h = mx.concatenate([*self.pending, h], axis=1)
             self.pending.clear()
+        self.save_state()
         return h
 
 
@@ -111,7 +90,12 @@ class Spark3Model(nn.Module):
         if args.vision_config is not None:
             from .vision import VisionTransformer
 
-            self.visual = VisionTransformer(args.vision_config)
+            self.vision_tower = VisionTransformer(args.vision_config)
+
+    @property
+    def visual(self):
+        # Preserve access to the tower without registering its weights twice.
+        return self.vision_tower
 
     def __call__(self, inputs, cache=None, input_embeddings=None):
         h = self.embedding(inputs) if input_embeddings is None else input_embeddings
@@ -130,8 +114,7 @@ class Spark3Model(nn.Module):
                 layer.self_attn(
                     layer.normalize(h), c, kv_only=True, positions=positions
                 )
-                cache.remaining -= h.shape[1]
-                return None
+                return cache.collect_tail(h)
             h, kv = layer(h, c, shared_kv, positions=positions)
             if i == self.source:
                 shared_kv = kv
@@ -146,6 +129,8 @@ class Spark3Model(nn.Module):
                     shared_kv = k, v, pooled, offset, "causal"
                     # Restart late sliding caches at the absolute RoPE position.
                     for j in range(i + 1, len(cache)):
+                        if isinstance(cache[j], ArraysCache):
+                            break
                         cache[j] = RotatingKVCache(cache.window)
                         cache[j].offset = offset
         # Only the final prompt row is needed for sampling.
@@ -166,7 +151,17 @@ class Model(nn.Module):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(self, inputs, cache=None, input_embeddings=None):
-        h = self.model(inputs, cache, input_embeddings)
+        # A direct forward pass can also resume a cache loaded from disk.
+        if (
+            cache
+            and not isinstance(cache, Spark3Cache)
+            and isinstance(cache[-1], ArraysCache)
+        ):
+            restored = Spark3Cache(self.args, cache)
+            h = self.model(inputs, restored, input_embeddings)
+            cache[:] = restored
+        else:
+            h = self.model(inputs, cache, input_embeddings)
         if h is None:
             return None
         if self.args.tie_word_embeddings:
@@ -188,17 +183,18 @@ class Model(nn.Module):
                 caches.append(c)
         return caches
 
-    def restore_prompt_cache(self, layers):
-        """Restore the container for text caches saved without prompt state."""
-        if isinstance(layers, Spark3Cache):
-            return layers
-        cache = Spark3Cache(self.args)
-        cache.extend(layers)
-        return cache
+    def prepare_prefill(self, cache, length, chunk_size):
+        # The upstream loader returns a plain list. Keep the caller's list in sync.
+        state = (
+            cache if isinstance(cache, Spark3Cache) else Spark3Cache(self.args, cache)
+        )
+        state.prepare_prefill(length, chunk_size, self.args.ced_prefill_mode)
+        if state is not cache:
+            cache[:] = state
 
     def prepare_image_prompt(self, input_ids, *, pixel_values, image_grid_thw):
         """Bind image coordinates to the same request as the fused embeddings."""
-        if not hasattr(self.model, "visual") or input_ids.ndim != 1:
+        if not hasattr(self.model, "vision_tower") or input_ids.ndim != 1:
             raise ValueError("Spark3 images require a vision tower and one prompt")
         slots = [
             i
@@ -220,13 +216,14 @@ class Model(nn.Module):
         cache.image_positions = build_mrope_positions(
             len(input_ids), image_grid_thw, offsets
         )
-        features = self.model.visual(pixel_values, image_grid_thw)
+        cache.save_state()
+        features = self.model.vision_tower(pixel_values, image_grid_thw)
         embeddings = self.model.embedding(input_ids)
         embeddings[mx.array(slots)] = features.astype(embeddings.dtype)
         mx.eval(embeddings, cache.image_positions)
         return {"input_embeddings": embeddings, "prompt_cache": cache}
 
-    def prefill_cache(self, tokens, cache=None, chunk_size=2048, mode="tail"):
+    def prefill_cache(self, tokens, cache=None, chunk_size=2048):
         """Prefill prompt[:-1]. Pass the last token to finish the CED window."""
         if chunk_size < 1:
             raise ValueError("chunk_size must be positive")
@@ -234,7 +231,9 @@ class Model(nn.Module):
             cache = self.make_cache()
         elif any(not c.empty() for c in cache):
             raise ValueError("Prefill requires an empty cache")
-        cache.prepare_prefill(len(tokens) + 1, chunk_size, mode)
+        if not isinstance(cache, Spark3Cache):
+            cache = Spark3Cache(self.args, cache)
+        self.prepare_prefill(cache, len(tokens) + 1, chunk_size)
         for start in range(0, len(tokens), chunk_size):
             self.model(mx.array(tokens[start : start + chunk_size])[None], cache)
             mx.eval([c.state for c in cache])
@@ -249,7 +248,7 @@ class Model(nn.Module):
     @staticmethod
     def quant_predicate(path, module):
         return not (
-            path.startswith("model.visual.")
+            path.startswith("model.vision_tower.")
             or ".indexer." in path
             or path.endswith("self_attn.g_proj")
         )
@@ -297,7 +296,7 @@ class Model(nn.Module):
 
     def sanitize(self, weights):
         weights = {hulk2_parameter_name(k): v for k, v in weights.items()}
-        patch = weights.get("model.visual.patch_embed.proj.weight")
+        patch = weights.get("model.vision_tower.patch_embed.proj.weight")
         vision = self.args.vision_config
         if vision is not None and patch is not None and patch.dtype != mx.uint32:
             width = 3 * vision.temporal_patch_size * vision.patch_size**2
@@ -308,7 +307,7 @@ class Model(nn.Module):
         self._match_projections(weights)
         ignored = ("draft_model.",)
         if vision is None:
-            ignored += ("model.visual.",)
+            ignored += ("model.vision_tower.",)
         if self.args.tie_word_embeddings:
             ignored += ("lm_head.",)
         ignored += tuple(
@@ -339,17 +338,21 @@ def hulk2_parameter_name(name: str) -> str:
             .replace(".self_attn.gate_proj.", ".self_attn.g_proj.")
             .replace(".qsa_indexer.", ".indexer.")
         )
+    if name.startswith("model.visual."):
+        # Earlier MLX checkpoints used model.visual for the vision tower.
+        return name.replace("model.visual.", "model.vision_tower.", 1)
     if name == "visual.pos_embed":
-        return "model.visual.pos_embed.weight"
+        name = "visual.pos_embed.weight"
     if name in ("visual.patch_embed.weight", "visual.patch_embed.bias"):
-        return name.replace("visual.patch_embed.", "model.visual.patch_embed.proj.")
+        name = name.replace("visual.patch_embed.", "visual.patch_embed.proj.")
     if name.startswith("projector."):
         name = name.replace("projector.", "visual.merger.", 1)
     if name.startswith("visual."):
         if name.startswith("visual.blocks.") and ".attn." not in name:
             name = name.replace(".proj.", ".attn.proj.").replace(".qkv.", ".attn.qkv.")
-        return "model." + (
-            name.replace(".merger.mlp.", ".merger.")
+        return (
+            name.replace("visual.", "model.vision_tower.", 1)
+            .replace(".merger.mlp.", ".merger.")
             .replace(".merger.0.", ".merger.linear_fc1.")
             .replace(".merger.2.", ".merger.linear_fc2.")
             .replace(".mlp.0.", ".mlp.linear_fc1.")
