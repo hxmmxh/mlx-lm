@@ -106,6 +106,17 @@ optional beginning-of-sequence token. Image prompts need a fresh cache so
 the image coordinates stay with their embeddings during prefill and decode.
 The CLI applies EXIF orientation before processing images.
 
+The Spark3 processor accepts grayscale files, PIL images, and NumPy or MLX
+arrays with shape `[H, W]`, `[H, W, 1]` or `[1, H, W]`. It uses channels last
+for ambiguous shapes. For a channels-first float image in [0, 1], call
+`processor(text, images=image, images_kwargs={"input_data_format": "channels_first", "do_rescale": False})`.
+
+During inference, the vision tower reuses absolute position and RoPE tables
+for matching patch grids. It keeps up to 8 grids and 32 MiB per tower.
+Image features are computed separately for each input. Call
+`model.model.visual.clear_position_cache()` to release the tables or after
+in-place changes to the position weights.
+
 For text continuation, `save_prompt_cache` and `load_prompt_cache` preserve
 the CED window state and image coordinates. Older text caches still work.
 Rebuild older image caches from the original images and prompt because

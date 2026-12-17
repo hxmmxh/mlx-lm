@@ -4,6 +4,7 @@
 """Spark X3 still-image encoder and spatial merger."""
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -219,6 +220,48 @@ class SpatialMerger(nn.Module):
         return self.linear_fc2(nn.gelu(self.linear_fc1(x)))
 
 
+class _PositionCache:
+    """Per-tower inference tables, kept outside the MLX parameter tree."""
+
+    max_bytes = 32 * 1024 * 1024
+    max_entries = 8
+
+    def __init__(self):
+        self.tables = OrderedDict()
+        self.clear()
+
+    def clear(self):
+        self.tables.clear()
+        self.nbytes = 0
+        self.weight = self.context = None
+
+    def prepare(self, weight, context):
+        # MLX load_weights/update replaces the array. Keep a reference so
+        # recycling a Python id cannot produce a false hit.
+        if self.weight is not weight or self.context != context:
+            self.clear()
+            self.weight = weight
+            self.context = context
+
+    def get(self, key):
+        tables = self.tables.get(key)
+        if tables is not None:
+            self.tables.move_to_end(key)
+        return tables
+
+    def put(self, key, tables):
+        size = sum(x.nbytes for x in tables)
+        if size > self.max_bytes:
+            return
+        while (
+            len(self.tables) >= self.max_entries or self.nbytes + size > self.max_bytes
+        ):
+            _, oldest = self.tables.popitem(last=False)
+            self.nbytes -= sum(x.nbytes for x in oldest)
+        self.tables[key] = tables
+        self.nbytes += size
+
+
 class VisionTransformer(nn.Module):
     def __init__(self, args):
         super().__init__()
@@ -227,6 +270,56 @@ class VisionTransformer(nn.Module):
         self.pos_embed = PositionEmbedding(args)
         self.blocks = [VisionBlock(args) for _ in range(args.depth)]
         self.merger = SpatialMerger(args)
+        self._position_cache = _PositionCache()
+
+    def clear_position_cache(self):
+        """Release the tables after in-place updates to position weights."""
+        self._position_cache.clear()
+
+    def _grid_positions(self, height, width, dtype):
+        absolute = group_spatial(self.pos_embed(height, width), height, width)
+        rows, columns = mx.meshgrid(mx.arange(height), mx.arange(width), indexing="ij")
+        coords = group_spatial(mx.stack([rows, columns], axis=-1), height, width)
+        axis_dim = self.args.hidden_size // self.args.num_heads // 2
+        frequency = self.args.rope_theta ** (
+            -mx.arange(0, axis_dim, 2, dtype=mx.float32) / axis_dim
+        )
+        angle = (coords[..., None] * frequency * self.args.rope_alpha).reshape(
+            height * width, 1, -1
+        )
+        return (
+            absolute.astype(dtype),
+            mx.cos(angle).astype(dtype),
+            mx.sin(angle).astype(dtype),
+        )
+
+    def _positions(self, grids, dtype):
+        cache = self._position_cache
+        if self.training:
+            cache.clear()
+        else:
+            cache.prepare(
+                self.pos_embed.weight,
+                (
+                    mx.default_stream(mx.default_device()),
+                    dtype,
+                    tuple(self.pos_embed.base_grid),
+                    self.args.rope_theta,
+                    self.args.rope_alpha,
+                ),
+            )
+        parts = []
+        for _, height, width in grids:
+            key = (height, width)
+            tables = cache.get(key) if not self.training else None
+            if tables is None:
+                tables = self._grid_positions(height, width, dtype)
+                if not self.training:
+                    cache.put(key, tables)
+            parts.append(tables)
+        if len(parts) == 1:
+            return parts[0]
+        return tuple(mx.concatenate(items) for items in zip(*parts, strict=True))
 
     def __call__(self, pixel_values, image_grid_thw):
         grids = (
@@ -251,29 +344,8 @@ class VisionTransformer(nn.Module):
         if sum(h * w for _, h, w in grids) != pixel_values.shape[0]:
             raise ValueError("vision grid patch count differs from pixel_values")
         hidden = self.patch_embed(pixel_values)
-        positions, coordinates = [], []
-        for _, height, width in grids:
-            positions.append(
-                group_spatial(self.pos_embed(height, width), height, width)
-            )
-            rows, columns = mx.meshgrid(
-                mx.arange(height), mx.arange(width), indexing="ij"
-            )
-            coordinates.append(
-                group_spatial(mx.stack([rows, columns], axis=-1), height, width)
-            )
-        hidden = hidden + mx.concatenate(positions).astype(hidden.dtype)
-        axis_dim = self.args.hidden_size // self.args.num_heads // 2
-        frequency = self.args.rope_theta ** (
-            -mx.arange(0, axis_dim, 2, dtype=mx.float32) / axis_dim
-        )
-        angle = (
-            mx.concatenate(coordinates)[..., None] * frequency * self.args.rope_alpha
-        ).reshape(len(hidden), 1, -1)
-        cos, sin = (
-            mx.cos(angle).astype(hidden.dtype),
-            mx.sin(angle).astype(hidden.dtype),
-        )
+        position, cos, sin = self._positions(grids, hidden.dtype)
+        hidden = hidden + position
         lengths = [h * w for _, h, w in grids]
         for block in self.blocks:
             hidden = block(hidden, cos, sin, lengths)

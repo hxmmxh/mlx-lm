@@ -187,16 +187,31 @@ class TestHulk2(unittest.TestCase):
                 self.assertTrue(mx.array_equal(actual, expected))
 
     def test_cli_image_orientation(self):
+        self._check_cli_image(
+            "rotated.jpg",
+            np.arange(64 * 96 * 3, dtype=np.uint8).reshape(64, 96, 3),
+            rotate=True,
+        )
+
+    def test_cli_float_grayscale(self):
+        self._check_cli_image(
+            "gray.tiff", np.linspace(0, 1, 64 * 96, dtype=np.float32).reshape(96, 64)
+        )
+
+    def _check_cli_image(self, filename, pixels, rotate=False):
         from PIL import Image
 
         params = config()
         processor = load_processor(params)
         with tempfile.TemporaryDirectory() as root:
-            path = Path(root) / "rotated.jpg"
-            exif = Image.Exif()
-            exif[274] = 6
-            pixels = np.arange(64 * 96 * 3, dtype=np.uint8).reshape(64, 96, 3)
-            Image.fromarray(pixels).save(path, exif=exif)
+            path = Path(root) / filename
+            image = Image.fromarray(pixels)
+            if rotate:
+                exif = Image.Exif()
+                exif[274] = 6
+                image.save(path, exif=exif)
+            else:
+                image.save(path)
             _, media = processor("Q", images=[path])
             self.assertEqual(media["image_grid_thw"], [[1, 6, 4]])
             tokenizer = Mock(has_chat_template=False, eos_token_ids={1})
@@ -215,6 +230,149 @@ class TestHulk2(unittest.TestCase):
             cli = model.prepare_image_prompt.call_args.kwargs
             self.assertEqual(cli["image_grid_thw"], media["image_grid_thw"])
             self.assertTrue(mx.array_equal(cli["pixel_values"], media["pixel_values"]))
+
+    def test_grayscale_mixed_batch(self):
+        from PIL import Image
+
+        processor = load_processor(config())
+        gray = np.arange(32 * 64, dtype=np.uint8).reshape(32, 64)
+        original = gray.copy()
+        pil = Image.fromarray(gray)
+        color = Image.new("RGB", (64, 64), "red")
+        rgb = np.repeat(gray[..., None], 3, axis=2)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "gray.png"
+            pil.save(path)
+            for resize in (False, True):
+                options = dict(
+                    do_resize=resize,
+                    min_pixels=8192,
+                    image_mean=[0.2, 0.3, 0.4],
+                    image_std=[0.6, 0.5, 0.4],
+                )
+                expected, reference = processor(
+                    "Q", images=[rgb, color], images_kwargs=options
+                )
+                for image in (
+                    path,
+                    pil,
+                    gray,
+                    gray[..., None],
+                    gray[None],
+                    mx.array(gray[None]),
+                ):
+                    prompt, media = processor(
+                        "Q", images=[image, color], images_kwargs=options
+                    )
+                    self.assertEqual(prompt, expected)
+                    self.assertEqual(
+                        media["image_grid_thw"], reference["image_grid_thw"]
+                    )
+                    self.assertTrue(
+                        mx.array_equal(media["pixel_values"], reference["pixel_values"])
+                    )
+        np.testing.assert_array_equal(gray, original)
+        self.assertEqual(pil.mode, "L")
+
+    def test_float_grayscale(self):
+        from PIL import Image
+
+        processor = load_processor(config())
+        gray = np.arange(32 * 32, dtype=np.float32).reshape(32, 32) % 128 / 128
+        options = dict(do_rescale=False, do_resize=False)
+        for image in (
+            gray,
+            gray[None],
+            gray[..., None],
+            Image.fromarray(gray),
+            gray.astype(np.float16),
+            mx.array(gray, dtype=mx.bfloat16),
+        ):
+            _, media = processor("Q", images=image, images_kwargs=options)
+            patch = np.asarray(media["pixel_values"][0]).reshape(3, 16, 16)
+            expected = np.broadcast_to(gray[:16, :16] * 2 - 1, patch.shape)
+            np.testing.assert_array_equal(patch, expected)
+
+    def test_grayscale_layout(self):
+        params = config()
+        params["vision_config"]["patch_size"] = 2
+        processor = load_processor(params)
+        gray = np.arange(32, dtype=np.uint8).reshape(8, 4)
+        rgb = np.repeat(gray[..., None], 3, axis=2)
+        expected, _ = processor.process_images([rgb], do_resize=False)
+        # Without an explicit layout, [1, 8, 4] is a one-row RGBA image.
+        for layout, image in (
+            ("channels_first", gray[None]),
+            ("channels_last", gray[..., None]),
+        ):
+            actual, grids = processor.process_images(
+                [image], do_resize=False, input_data_format=layout
+            )
+            self.assertEqual(grids, [[1, 4, 2]])
+            self.assertTrue(mx.array_equal(actual, expected))
+        with self.assertRaisesRegex(ValueError, "input_data_format"):
+            processor.process_images([gray], input_data_format="invalid")
+
+    def test_position_cache_reuse(self):
+        tower = self.model.model.visual
+        grids = [[1, 2, 4], [1, 4, 2], [1, 2, 4]]
+        pixels = mx.random.normal((24, 768))
+        tower.train()
+        expected = tower(pixels, grids)
+        mx.eval(expected)
+        params = set(dict(tree_flatten(tower.parameters())))
+        tower.eval()
+        with patch.object(
+            tower, "_grid_positions", wraps=tower._grid_positions
+        ) as build:
+            mx.eval(tower(-pixels, grids))
+            self.assertTrue(mx.array_equal(tower(pixels, grids), expected))
+            self.assertEqual(build.call_count, 2)
+            self.assertEqual(set(dict(tree_flatten(tower.parameters()))), params)
+            tower.train()
+            mx.eval(tower(pixels, grids))
+            self.assertEqual(build.call_count, 5)
+            self.assertFalse(tower._position_cache.tables)
+
+    def test_position_cache_invalidation(self):
+        tower = self.model.model.visual
+        grids = [[1, 4, 4]]
+        original = tower._positions(grids, mx.float32)
+        tower.update({"pos_embed": {"weight": tower.pos_embed.weight + 1}})
+        changed = tower._positions(grids, mx.float32)
+        self.assertTrue(mx.array_equal(changed[0], original[0] + 1))
+        tower.args.rope_alpha *= 2
+        rotated = tower._positions(grids, mx.float32)
+        self.assertFalse(mx.array_equal(rotated[1], changed[1]))
+        half = tower._positions(grids, mx.float16)
+        self.assertTrue(all(x.dtype == mx.float16 for x in half))
+        with mx.stream(mx.new_stream(mx.default_device())):
+            self.assertIsNot(tower._positions(grids, mx.float16), half)
+        tower.clear_position_cache()
+        self.assertFalse(tower._position_cache.tables)
+        self.assertEqual(tower._position_cache.nbytes, 0)
+
+    def test_position_cache_limits(self):
+        tower = self.model.model.visual
+        cache = tower._position_cache
+
+        def fill(h, w):
+            return tower._positions([[1, h, w]], mx.float32)
+
+        size = sum(x.nbytes for x in fill(2, 4))
+        for limit, value in (("max_bytes", 2 * size), ("max_entries", 2)):
+            with patch.object(cache, limit, value):
+                tower.clear_position_cache()
+                a = fill(2, 4)
+                fill(2, 2)
+                self.assertIs(fill(2, 4), a)
+                fill(4, 2)
+                self.assertEqual(list(cache.tables), [(2, 4), (4, 2)])
+                self.assertEqual(cache.nbytes, 2 * size)
+                if limit == "max_bytes":
+                    self.assertEqual(fill(4, 6)[0].shape, (24, 16))
+                    self.assertEqual(list(cache.tables), [(2, 4), (4, 2)])
+                    self.assertEqual(cache.nbytes, 2 * size)
 
     def test_layout(self):
         native = {

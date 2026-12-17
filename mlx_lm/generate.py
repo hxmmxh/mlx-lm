@@ -2228,12 +2228,17 @@ def main():
         processor = load_processor(config)
         if processor is None:
             raise ValueError(f"The model {model_path} does not take images.")
-        from PIL import Image, ImageOps
+        if getattr(processor, "accepts_image_paths", False):
+            images = args.image
+        else:
+            from PIL import Image, ImageOps
 
-        images = []
-        for path in args.image:
-            with Image.open(path) as image:
-                images.append(np.asarray(ImageOps.exif_transpose(image).convert("RGB")))
+            images = []
+            for path in args.image:
+                with Image.open(path) as image:
+                    images.append(
+                        np.asarray(ImageOps.exif_transpose(image).convert("RGB"))
+                    )
         prompt, media_inputs = processor(prompt, images=images)
     else:
         media_inputs = {}

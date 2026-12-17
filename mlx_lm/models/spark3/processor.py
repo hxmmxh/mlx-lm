@@ -27,7 +27,29 @@ def smart_resize(height, width, factor, min_pixels, max_pixels):
     return h, w
 
 
+def _image_array(source, layout):
+    """Return HW grayscale or channels-last pixels for Pillow."""
+    if isinstance(source, mx.array) and source.dtype == mx.bfloat16:
+        source = source.astype(mx.float32)
+    pixels = np.asarray(source)
+    if pixels.ndim == 3:
+        # Keep one-row RGB(A) images in HWC unless the caller specifies CHW.
+        if layout == "channels_first" or (
+            layout is None
+            and pixels.shape[0] == 1
+            and pixels.shape[-1] not in (1, 2, 3, 4)
+        ):
+            pixels = np.moveaxis(pixels, 0, -1)
+        if pixels.shape[-1] == 1:
+            pixels = pixels[..., 0]
+    if pixels.ndim == 2 and np.issubdtype(pixels.dtype, np.floating):
+        pixels = pixels.astype(np.float32, copy=False)
+    return pixels
+
+
 class Processor:
+    accepts_image_paths = True
+
     def __init__(self, config):
         self.vision = VisionArgs.from_dict(config["vision_config"])
         self.image_token = config.get("image_token") or "<｜image▁pad｜>"
@@ -39,7 +61,7 @@ class Processor:
             return None
         return cls(config)
 
-    def __call__(self, text, *, images):
+    def __call__(self, text, *, images, images_kwargs=None):
         if images is None:
             raise ValueError("Spark3 requires at least one image")
         if not isinstance(images, (list, tuple)):
@@ -49,7 +71,8 @@ class Processor:
             bos = "<｜start▁of▁sentence｜>"
             start = len(bos) if text.startswith(bos) else 0
             text = text[:start] + marker * len(images) + text[start:]
-        pixels, grids = self.process_images(images, compact_patches=True)
+        options = {"compact_patches": True, **(images_kwargs or {})}
+        pixels, grids = self.process_images(images, **options)
         counts = [h * w // 4 for _, h, w in grids]
         parts = text.split(self.image_token)
         if len(parts) == len(images) + 1:
@@ -69,6 +92,11 @@ class Processor:
             raise ImportError("Install Pillow to process images") from exc
 
         config = self.image_config | overrides
+        layout = config.get("input_data_format")
+        if layout not in (None, "channels_first", "channels_last"):
+            raise ValueError(
+                "input_data_format must be channels_first or channels_last"
+            )
         vision = self.vision
         patch, merge = vision.patch_size, vision.spatial_merge_size
         compact = compact_patches and vision.temporal_patch_size == 2
@@ -91,12 +119,16 @@ class Processor:
                 with Image.open(source) as opened:
                     # Transposing or converting can discard animation metadata.
                     compact = compact and not getattr(opened, "is_animated", False)
-                    image = ImageOps.exif_transpose(opened).convert("RGB")
+                    image = ImageOps.exif_transpose(opened)
             elif isinstance(source, Image.Image):
                 compact = compact and not getattr(source, "is_animated", False)
-                image = ImageOps.exif_transpose(source).convert("RGB")
+                image = ImageOps.exif_transpose(source)
             else:
-                image = Image.fromarray(np.asarray(source)).convert("RGB")
+                image = Image.fromarray(_image_array(source, layout))
+            # Pillow's RGB conversion quantizes floating-point grayscale to
+            # uint8. Resize in mode F and broadcast before RGB normalization.
+            if image.mode != "F":
+                image = image.convert("RGB")
             if config.get("do_resize", True):
                 h, w = smart_resize(
                     image.height, image.width, patch * merge, min_pixels, max_pixels
@@ -105,6 +137,8 @@ class Processor:
                     (w, h), resample=config.get("resample", Image.Resampling.BICUBIC)
                 )
             values = np.asarray(image, dtype=np.float32)
+            if image.mode == "F":
+                values = np.broadcast_to(values[..., None], (*values.shape, 3))
             h, w = values.shape[:2]
             if h % (patch * merge) or w % (patch * merge):
                 raise ValueError(
